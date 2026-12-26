@@ -607,8 +607,11 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private fun formatUserFacingError(e: Exception): String {
         val raw = e.localizedMessage.orEmpty()
         return when {
+            raw.contains("Default FirebaseApp is not initialized", ignoreCase = true) ||
+                raw.contains("initializeApp", ignoreCase = true) ->
+                "Is APK build me Firebase config (google-services.json) missing hai. GitHub Secrets me GOOGLE_SERVICES_JSON aur FIREBASE_APPLET_CONFIG_XML add karke Build Nova APK dobara run karein. Tab tak phone controls, math, Quick Tools, aur 168 live APIs turant kaam kar rahe hain."
             raw.contains("App Check", ignoreCase = true) || raw.contains("403") ->
-                "Firebase App Check token is invalid. Publish/install the release build (or pass a registered debug token) so attestation succeeds."
+                "Firebase App Check token is invalid. Publish/install the release build (with FIREBASE_APPLET_CONFIG_XML secret) so attestation succeeds."
             else -> raw.ifBlank { "Request failed. Check connection and try again." }
         }
     }

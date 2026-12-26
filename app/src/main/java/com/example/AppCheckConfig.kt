@@ -26,7 +26,11 @@ private var appCheckFactoryInstalled = false
 fun configureAppCheck(context: Context, intent: Intent?) {
     try {
         if (FirebaseApp.getApps(context).isEmpty()) {
-            FirebaseApp.initializeApp(context)
+            val initialized = FirebaseApp.initializeApp(context)
+            if (initialized == null && FirebaseApp.getApps(context).isEmpty()) {
+                Log.w(TAG, "FirebaseApp could not initialize (google-services.json missing from this build).")
+                return
+            }
         }
 
         if (BuildConfig.DEBUG) {
