@@ -55,7 +55,11 @@ fun CodeBlockCard(
     modifier: Modifier = Modifier
 ) {
     val accent = LocalNeonAccent.current
-    val highlighted = remember(block.code) { highlightCode(block.code) }
+    val lineCount = remember(block.code) { block.code.count { it == '\n' } + 1 }
+    val highlighted = remember(block.code) {
+        if (block.code.length <= 20_000) highlightCode(block.code)
+        else AnnotatedString(block.code)
+    }
 
     Column(
         modifier = modifier
@@ -87,7 +91,7 @@ fun CodeBlockCard(
                     modifier = Modifier.size(16.dp)
                 )
                 Text(
-                    text = block.language.uppercase(),
+                    text = "${block.language.uppercase()} · $lineCount lines",
                     style = MaterialTheme.typography.labelMedium,
                     color = accent.primary
                 )
@@ -140,7 +144,7 @@ fun CodeBlockCard(
 }
 
 private val KEYWORD_REGEX = Regex(
-    "\\b(fun|val|var|class|object|interface|data|sealed|enum|return|if|else|when|for|while|do|try|catch|finally|import|package|suspend|override|private|public|internal|protected|def|async|await|const|let|function|export|from|new|true|false|null|None|True|False|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|JOIN|CREATE|TABLE|int|float|double|string|String|Boolean|Int|Long|Unit|void|public|static|final)\\b"
+    "\\b(fun|val|var|class|object|interface|data|sealed|enum|return|if|else|when|for|while|do|try|catch|finally|import|package|suspend|override|private|public|internal|protected|def|async|await|const|let|function|export|from|new|true|false|null|None|True|False|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|JOIN|CREATE|TABLE|int|float|double|string|String|Boolean|Int|Long|Unit|void|static|final)\\b"
 )
 private val STRING_REGEX = Regex("\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'")
 private val NUMBER_REGEX = Regex("\\b\\d+(?:\\.\\d+)?\\b")

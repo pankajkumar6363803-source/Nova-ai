@@ -141,11 +141,11 @@ enum class VoicePreset(
 }
 
 enum class CodingMode(val id: String, val label: String, val instruction: String) {
-    GENERATE("generate", "Build", "Write clean, complete, production-ready code with brief usage notes."),
-    DEBUG("debug", "Fix Bug", "Find every bug or edge case, explain the root cause concisely, and provide the corrected complete code."),
-    EXPLAIN("explain", "Explain", "Explain clearly step by step how this code works, its complexity, and key concepts."),
-    OPTIMIZE("optimize", "Optimize", "Refactor for maximum speed, readability, and clean architecture with best practices."),
-    CONVERT("convert", "Convert", "Convert the logic cleanly into the target programming language while preserving behavior.")
+    GENERATE("generate", "Build", "Deliver complete, compile-ready, production-grade code with exact imports, full error handling, and concise setup notes. Zero TODOs or omissions."),
+    DEBUG("debug", "Fix Bug", "Diagnose every root cause (syntax, types, null-safety, state, edge cases), explain briefly, and output the complete fixed code."),
+    EXPLAIN("explain", "Explain", "Give a crisp, accurate step-by-step walkthrough covering flow, edge cases, and time/space complexity."),
+    OPTIMIZE("optimize", "Optimize", "Refactor for speed, memory, readability, and clean architecture while keeping behavior 100% intact. Output full updated code."),
+    CONVERT("convert", "Convert", "Port the complete logic idiomatically into the target language preserving every edge case and behavior.")
 }
 
 data class AssistantSettings(

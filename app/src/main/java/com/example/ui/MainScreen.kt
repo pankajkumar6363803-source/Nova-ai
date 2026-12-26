@@ -117,6 +117,7 @@ fun MainScreen(
     val availableVoices by viewModel.availableVoices.collectAsStateWithLifecycle()
     val isRecordingVoice by viewModel.isRecordingVoice.collectAsStateWithLifecycle()
     val customVoiceStatus by viewModel.customVoiceStatus.collectAsStateWithLifecycle()
+    val networkLabel by viewModel.networkLabel.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
 
     // Zero-permission SAF audio file picker for custom voice clip
@@ -260,6 +261,8 @@ fun MainScreen(
                                 viewModel.saveCodeSnippet(title, lang, code)
                             },
                             onDismissAction = viewModel::dismissActionBanner,
+                            networkLabel = networkLabel,
+                            onRetryLast = viewModel::retryLastCommand,
                             modifier = mod
                         )
 
@@ -269,6 +272,9 @@ fun MainScreen(
                             lastResult = lastCodeResult,
                             savedSnippets = savedSnippets,
                             onGenerateCode = viewModel::runCodingStudio,
+                            onContinueCode = viewModel::continueCodingStudio,
+                            onRetryCode = viewModel::retryCodingStudio,
+                            onStopCode = viewModel::stopCodingStudio,
                             onVoiceToCode = { cb ->
                                 val ok = ContextCompat.checkSelfPermission(
                                     context, Manifest.permission.RECORD_AUDIO

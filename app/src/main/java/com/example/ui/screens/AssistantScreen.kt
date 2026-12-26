@@ -43,6 +43,7 @@ import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.CircularProgressIndicator
@@ -111,6 +112,8 @@ fun AssistantScreen(
     onShareCode: (String, String) -> Unit,
     onSaveCode: (String, String, String) -> Unit,
     onDismissAction: () -> Unit,
+    networkLabel: String? = null,
+    onRetryLast: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val accent = LocalNeonAccent.current
@@ -176,6 +179,16 @@ fun AssistantScreen(
                         style = MaterialTheme.typography.labelMedium,
                         color = TextSecondary
                     )
+                    if (!networkLabel.isNullOrBlank()) {
+                        val netColor = if (networkLabel.equals("Offline", ignoreCase = true)) ErrorNeon else NeonAmber
+                        Text(
+                            text = "· $networkLabel",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = netColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
 
@@ -285,7 +298,8 @@ fun AssistantScreen(
                         isError = msg.isError,
                         onCopyCode = onCopyCode,
                         onShareCode = onShareCode,
-                        onSaveCode = onSaveCode
+                        onSaveCode = onSaveCode,
+                        onRetry = if (msg.isError) onRetryLast else null
                     )
                 }
             }
@@ -579,7 +593,8 @@ private fun AssistantBubble(
     isError: Boolean,
     onCopyCode: (String, String) -> Unit,
     onShareCode: (String, String) -> Unit,
-    onSaveCode: (String, String, String) -> Unit
+    onSaveCode: (String, String, String) -> Unit,
+    onRetry: (() -> Unit)? = null
 ) {
     val accent = LocalNeonAccent.current
     val segments = remember(content) { MarkdownCodeParser.parseSegments(content) }
@@ -638,6 +653,32 @@ private fun AssistantBubble(
                                         seg.block.code
                                     )
                                 }
+                            )
+                        }
+                    }
+                }
+
+                if (isError && onRetry != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        GlassPill(
+                            selected = false,
+                            accentColor = accent.primary,
+                            onClick = onRetry,
+                            modifier = Modifier.testTag("retry_last_command_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = stringResource(R.string.cd_retry_command),
+                                tint = accent.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.action_retry),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = accent.primary
                             )
                         }
                     }

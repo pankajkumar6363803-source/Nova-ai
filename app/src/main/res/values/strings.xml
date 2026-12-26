@@ -26,4 +26,15 @@
     <string name="hint_command">Ask anything or give a phone command…</string>
     <string name="hint_code_prompt">Describe the code you want to build, debug, or convert…</string>
     <string name="perm_mic_rationale">Microphone permission is needed for live voice control.</string>
+    <string name="action_retry">Retry</string>
+    <string name="cd_retry_command">Retry last command</string>
+    <string name="action_paste">Paste</string>
+    <string name="cd_paste_prompt">Paste text from clipboard into prompt</string>
+    <string name="action_continue">Continue</string>
+    <string name="cd_continue_code">Continue generating remaining code</string>
+    <string name="action_copy_all">Copy All</string>
+    <string name="cd_copy_all_code">Copy all generated code blocks</string>
+    <string name="action_fix_errors">Fix Errors</string>
+    <string name="cd_fix_errors">Audit and fix errors in generated code</string>
+    <string name="cd_toggle_deep_mode">Toggle between Fast and Deep reasoning mode</string>
 </resources>

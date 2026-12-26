@@ -85,3 +85,24 @@ fun configureAppCheck(context: Context, intent: Intent?) {
         Log.e(TAG, "Failed to initialize Firebase App Check", e)
     }
 }
+
+/**
+ * Warms the App Check token cache asynchronously on startup so the user's first
+ * request on slow cellular networks doesn't spend its timeout waiting on attestation.
+ */
+fun prefetchAppCheckToken(context: Context) {
+    try {
+        if (FirebaseApp.getApps(context).isEmpty()) return
+        FirebaseAppCheck.getInstance()
+            .getAppCheckToken(false)
+            .addOnCompleteListener { task ->
+                if (task.isSuccessful) {
+                    Log.d(TAG, "App Check token warmed in background.")
+                } else {
+                    Log.w(TAG, "App Check background warm-up failed: ${task.exception?.localizedMessage}")
+                }
+            }
+    } catch (e: Exception) {
+        Log.w(TAG, "App Check prefetch skipped", e)
+    }
+}

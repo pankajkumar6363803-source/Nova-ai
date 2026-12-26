@@ -23,6 +23,7 @@ class MainActivity : ComponentActivity() {
 
         // STEP 1: Configure Firebase App Check with launch intent before UI or ViewModel operations
         configureAppCheck(this, intent)
+        prefetchAppCheckToken(this)
 
         enableEdgeToEdge()
 

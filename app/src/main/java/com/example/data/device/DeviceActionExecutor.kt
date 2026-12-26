@@ -1,5 +1,6 @@
 package com.example.data.device
 
+import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -12,6 +13,8 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Environment
+import android.os.StatFs
 import android.provider.AlarmClock
 import android.provider.MediaStore
 import android.provider.Settings
@@ -33,6 +36,7 @@ private val ALARM_TIME_REGEX = Regex("(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?")
 private val TIMER_NUM_REGEX = Regex("(\\d+)")
 private val PURE_MATH_PREFIX_REGEX = Regex("^(?:calculate|calc|solve|kitna hoga|what is|=)\\s*", RegexOption.IGNORE_CASE)
 private val PURE_MATH_BODY_REGEX = Regex("^[0-9.+\\-*/^()%\\s]+$")
+private val UNIT_CONVERT_REGEX = Regex("(-?\\d+(?:\\.\\d+)?)\\s*(km|m|cm|mi|mile|miles|ft|feet|kg|g|lb|lbs|oz|c|f|k|gb|mb|tb|kb)\\s*(?:to|in|mein)\\s*(km|m|cm|mi|mile|miles|ft|feet|kg|g|lb|lbs|oz|c|f|k|gb|mb|tb|kb)")
 
 class DeviceActionExecutor(private val context: Context) {
 
@@ -205,14 +209,25 @@ class DeviceActionExecutor(private val context: Context) {
                 dialNumber(number)
             }
 
+            // Device storage & RAM (instant 0 KB offline)
+            q.contains("storage") || q.contains("ram") || q.contains("memory kitni") || q == "memory" -> {
+                getStorageAndRamStatus()
+            }
+
+            // Network / Internet speed check (instant 0 KB offline)
+            q.contains("network status") || q.contains("internet check") || q.contains("net check") ||
+                q.contains("internet status") || q.contains("wifi status") -> {
+                getNetworkDiagnostic()
+            }
+
             // Google Search explicit
             q.startsWith("search ") || q.startsWith("google ") -> {
                 val term = rawInput.substringAfter(" ").trim()
                 webSearch(term)
             }
 
-            // Instant exact offline arithmetic (zero network latency, exact precision)
-            else -> tryEvaluateQuickMath(q)
+            // Instant exact offline arithmetic & unit conversions (zero network latency)
+            else -> tryConvertUnits(q) ?: tryEvaluateQuickMath(q)
         }
     }
 
@@ -568,6 +583,93 @@ class DeviceActionExecutor(private val context: Context) {
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun getStorageAndRamStatus(): DeviceActionResult {
+        val stat = StatFs(Environment.getDataDirectory().path)
+        val totalGb = stat.totalBytes / (1024.0 * 1024.0 * 1024.0)
+        val freeGb = stat.availableBytes / (1024.0 * 1024.0 * 1024.0)
+        val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val mi = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(mi)
+        val freeRamGb = mi.availMem / (1024.0 * 1024.0 * 1024.0)
+        val totalRamGb = mi.totalMem / (1024.0 * 1024.0 * 1024.0)
+        val summary = String.format(Locale.US, "Storage %.1f/%.1f GB free · RAM %.1f/%.1f GB free", freeGb, totalGb, freeRamGb, totalRamGb)
+        return DeviceActionResult(
+            success = true,
+            actionType = "telemetry",
+            summary = summary,
+            spokenReply = String.format(
+                Locale.US,
+                "Phone storage: %.1f GB free (total %.1f GB). RAM: %.1f GB free (total %.1f GB).",
+                freeGb, totalGb, freeRamGb, totalRamGb
+            )
+        )
+    }
+
+    private fun getNetworkDiagnostic(): DeviceActionResult {
+        val net = NetworkStatusHelper.snapshot(appContext)
+        val status = if (!net.isOnline) {
+            "Abhi internet Offline hai. Phone actions, math, unit converter, aur Quick Tools bina internet chal rahe hain."
+        } else {
+            val kbpsText = if (net.downKbps > 0) " · Est. ${net.downKbps} kbps" else ""
+            "Internet active hai (${net.transportLabel}$kbpsText).${if (net.isSlowConnection) " Slow connection detected — compact fast mode ON hai." else ""}"
+        }
+        return DeviceActionResult(
+            success = net.isOnline,
+            actionType = "network",
+            summary = if (net.isOnline) net.transportLabel else "Offline",
+            spokenReply = status
+        )
+    }
+
+    private fun tryConvertUnits(lowerInput: String): DeviceActionResult? {
+        val match = UNIT_CONVERT_REGEX.find(lowerInput) ?: return null
+        val value = match.groupValues[1].toDoubleOrNull() ?: return null
+        val from = normalizeUnit(match.groupValues[2])
+        val to = normalizeUnit(match.groupValues[3])
+        val result: Double = when (from to to) {
+            "km" to "mi" -> value * 0.621371
+            "mi" to "km" -> value / 0.621371
+            "km" to "m" -> value * 1000.0
+            "m" to "km" -> value / 1000.0
+            "m" to "ft" -> value * 3.28084
+            "ft" to "m" -> value / 3.28084
+            "m" to "cm" -> value * 100.0
+            "cm" to "m" -> value / 100.0
+            "kg" to "lb" -> value * 2.20462
+            "lb" to "kg" -> value / 2.20462
+            "kg" to "g" -> value * 1000.0
+            "g" to "kg" -> value / 1000.0
+            "kg" to "oz" -> value * 35.274
+            "oz" to "kg" -> value / 35.274
+            "c" to "f" -> value * 9.0 / 5.0 + 32.0
+            "f" to "c" -> (value - 32.0) * 5.0 / 9.0
+            "c" to "k" -> value + 273.15
+            "k" to "c" -> value - 273.15
+            "gb" to "mb" -> value * 1024.0
+            "mb" to "gb" -> value / 1024.0
+            "tb" to "gb" -> value * 1024.0
+            "gb" to "tb" -> value / 1024.0
+            "mb" to "kb" -> value * 1024.0
+            "kb" to "mb" -> value / 1024.0
+            else -> return null
+        }
+        val outStr = String.format(Locale.US, "%.4f", result).trimEnd('0').trimEnd('.')
+        val inStr = String.format(Locale.US, "%.4f", value).trimEnd('0').trimEnd('.')
+        return DeviceActionResult(
+            success = true,
+            actionType = "convert",
+            summary = "Instant Convert · $outStr ${to.uppercase()}",
+            spokenReply = "$inStr ${from.uppercase()} = $outStr ${to.uppercase()}"
+        )
+    }
+
+    private fun normalizeUnit(raw: String): String = when (raw) {
+        "mile", "miles" -> "mi"
+        "feet" -> "ft"
+        "lbs" -> "lb"
+        else -> raw
     }
 
     private fun startSafeIntent(

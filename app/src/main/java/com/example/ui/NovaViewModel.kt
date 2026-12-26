@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.ai.NovaAiRepository
 import com.example.data.api.LiveApiHub
 import com.example.data.device.DeviceActionExecutor
+import com.example.data.device.NetworkStatusHelper
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.CodeSnippetEntity
 import com.example.data.local.NovaDatabase
@@ -90,8 +91,17 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
+    private val _networkLabel = MutableStateFlow<String?>(null)
+    val networkLabel: StateFlow<String?> = _networkLabel.asStateFlow()
+
     private var activeAiJob: Job? = null
     private var activeCodeJob: Job? = null
+    private var lastCommandSent: String? = null
+    private var lastObservedSlowMs: Long = 0L
+    private var lastCodePrompt: String = ""
+    private var lastCodeLanguage: String = "Kotlin"
+    private var lastCodeMode: CodingMode = CodingMode.GENERATE
+    private var lastCodeDeep: Boolean = false
 
     val avatarState: StateFlow<AvatarState> = combine(
         isListening,
@@ -112,6 +122,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         refreshTelemetry()
+        refreshNetworkLabel()
     }
 
     fun selectTab(tab: AppTab) {
@@ -128,6 +139,24 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshTelemetry() {
         _telemetry.value = deviceExecutor.getTelemetry()
+    }
+
+    private fun isRecentlySlow(): Boolean {
+        val elapsed = SystemClock.elapsedRealtime() - lastObservedSlowMs
+        return lastObservedSlowMs > 0L && elapsed in 0L..180_000L
+    }
+
+    fun refreshNetworkLabel() {
+        val net = NetworkStatusHelper.snapshot(getApplication())
+        _networkLabel.value = when {
+            !net.isOnline -> "Offline"
+            net.isSlowConnection || isRecentlySlow() -> "Weak Net"
+            else -> null
+        }
+    }
+
+    fun retryLastCommand() {
+        lastCommandSent?.let { sendAssistantCommand(it) }
     }
 
     fun startVoiceCommand() {
@@ -164,6 +193,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     fun sendAssistantCommand(rawInput: String) {
         val text = rawInput.trim()
         if (text.isBlank()) return
+        lastCommandSent = text
+        refreshNetworkLabel()
 
         voiceController.stopListening()
         voiceController.stopSpeaking()
@@ -213,7 +244,24 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            // 2.5. Live free no-key public API hub (cached & fast timeouts)
+            // 2.4. Check real-time connectivity before any network call so offline mode replies in 0ms.
+            val net = NetworkStatusHelper.snapshot(getApplication())
+            val useLowBandwidth = net.isSlowConnection || isRecentlySlow()
+            _networkLabel.value = when {
+                !net.isOnline -> "Offline"
+                useLowBandwidth -> "Weak Net"
+                else -> null
+            }
+            if (!net.isOnline) {
+                val offlineMsg = "Abhi internet band hai. Bina internet ke torch, battery, storage/RAM, network check, math, unit convert, alarm/timer, apps aur Quick Tools turant kaam karenge."
+                _aiState.value = AiStreamState.Error(offlineMsg)
+                launch(Dispatchers.IO) {
+                    localRepo.addMessage(role = "assistant", content = offlineMsg, isError = true)
+                }
+                return@launch
+            }
+
+            // 2.5. Live free no-key public API hub (cached, stale fallback & fast timeouts)
             _aiState.value = AiStreamState.Loading
             val liveApiAction = liveApiHub.tryHandleCommand(finalInput)
             if (liveApiAction != null) {
@@ -248,7 +296,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 aiRepo.streamAssistantReply(
                     prompt = finalInput,
                     history = historyPairs,
-                    settings = currentSettings
+                    settings = currentSettings,
+                    lowBandwidth = useLowBandwidth
                 ).collect { accumulated ->
                     latestRaw = accumulated
                     val preview = aiRepo.parseActionTag(accumulated).cleanText
@@ -297,7 +346,15 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 val finalReply = parsed.cleanText.ifBlank {
                     actionResult!!.spokenReply
                 }
-                val speedLabel = formatLatency(SystemClock.elapsedRealtime() - startedAtMs)
+                val elapsedMs = SystemClock.elapsedRealtime() - startedAtMs
+                if (elapsedMs > 10_000L) {
+                    lastObservedSlowMs = SystemClock.elapsedRealtime()
+                    _networkLabel.value = "Weak Net"
+                } else if (elapsedMs < 4_000L) {
+                    lastObservedSlowMs = 0L
+                    if (!net.isSlowConnection) _networkLabel.value = null
+                }
+                val speedLabel = formatLatency(elapsedMs)
                 val tag = if (actionResult != null) "${actionResult.summary} · $speedLabel" else speedLabel
 
                 launch(Dispatchers.IO) {
@@ -323,7 +380,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "AI reply timed out", e)
-                val msg = "Response timed out. Your internet connection may be slow — please try again."
+                lastObservedSlowMs = SystemClock.elapsedRealtime()
+                _networkLabel.value = "Weak Net"
+                val msg = "Internet bahut slow hai, reply time out ho gaya. Compact mode on kar diya hai — Retry dabayein ya offline commands use karein."
                 _aiState.value = AiStreamState.Error(msg)
                 launch(Dispatchers.IO) {
                     localRepo.addMessage(role = "assistant", content = msg, isError = true)
@@ -341,12 +400,32 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun runCodingStudio(prompt: String, language: String, mode: CodingMode) {
+    fun runCodingStudio(
+        prompt: String,
+        language: String,
+        mode: CodingMode,
+        deepThinking: Boolean = false
+    ) {
         val cleanPrompt = prompt.trim()
         if (cleanPrompt.isBlank()) return
 
+        lastCodePrompt = cleanPrompt
+        lastCodeLanguage = language
+        lastCodeMode = mode
+        lastCodeDeep = deepThinking
+        refreshNetworkLabel()
+
+        val net = NetworkStatusHelper.snapshot(getApplication())
+        val useLowBandwidth = net.isSlowConnection || isRecentlySlow()
+        if (!net.isOnline) {
+            _networkLabel.value = "Offline"
+            _codeState.value = AiStreamState.Error("Abhi internet band hai. Code generate karne ke liye internet on karein.")
+            return
+        }
+
         activeCodeJob?.cancel()
         activeCodeJob = viewModelScope.launch {
+            val startedAtMs = SystemClock.elapsedRealtime()
             _codeState.value = AiStreamState.Loading
             _lastCodeResult.value = ""
             try {
@@ -355,7 +434,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     prompt = cleanPrompt,
                     language = language,
                     mode = mode,
-                    settings = settings.value
+                    settings = settings.value,
+                    deepThinking = deepThinking,
+                    lowBandwidth = useLowBandwidth
                 ).collect { accumulated ->
                     full = accumulated
                     _lastCodeResult.value = accumulated
@@ -364,15 +445,21 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 if (full.isBlank()) {
                     _codeState.value = AiStreamState.Error("No code returned. Please refine your prompt.")
                 } else {
+                    val elapsedMs = SystemClock.elapsedRealtime() - startedAtMs
+                    if (elapsedMs > 20_000L) lastObservedSlowMs = SystemClock.elapsedRealtime()
                     _codeState.value = AiStreamState.Idle
-                    val summary = "${mode.label} complete for $language."
+                    val summary = "${mode.label} complete for $language (${formatLatency(elapsedMs)})."
+                    _toastMessage.value = summary
                     if (settings.value.autoSpeak) {
-                        voiceController.speak(summary, settings.value)
+                        voiceController.speak("${mode.label} complete for $language.", settings.value)
                     }
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Coding request timed out", e)
-                _codeState.value = AiStreamState.Error("Coding request timed out. Try a shorter prompt.")
+                lastObservedSlowMs = SystemClock.elapsedRealtime()
+                _networkLabel.value = "Weak Net"
+                val partialHint = if (_lastCodeResult.value.isNotBlank()) " Continue button dabakar aage ka code complete karein." else " Retry dabayein."
+                _codeState.value = AiStreamState.Error("Response slow hone se ruk gaya.$partialHint")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -380,6 +467,58 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 _codeState.value = AiStreamState.Error(formatUserFacingError(e))
             }
         }
+    }
+
+    fun continueCodingStudio() {
+        val existing = _lastCodeResult.value
+        if (existing.isBlank() || lastCodePrompt.isBlank()) return
+        val net = NetworkStatusHelper.snapshot(getApplication())
+        if (!net.isOnline) {
+            _networkLabel.value = "Offline"
+            _codeState.value = AiStreamState.Error("Internet band hai. Continue karne ke liye internet on karein.")
+            return
+        }
+
+        activeCodeJob?.cancel()
+        activeCodeJob = viewModelScope.launch {
+            _codeState.value = AiStreamState.Streaming(existing)
+            try {
+                var full = existing
+                aiRepo.streamContinueCoding(
+                    originalPrompt = lastCodePrompt,
+                    existingOutput = existing,
+                    language = lastCodeLanguage,
+                    mode = lastCodeMode,
+                    settings = settings.value
+                ).collect { accumulated ->
+                    full = accumulated
+                    _lastCodeResult.value = accumulated
+                    _codeState.value = AiStreamState.Streaming(accumulated)
+                }
+                _codeState.value = AiStreamState.Idle
+                _toastMessage.value = "Code extended (${full.count { it == '\n' } + 1} lines)"
+            } catch (e: TimeoutCancellationException) {
+                Log.e(TAG, "Coding continuation timed out", e)
+                _codeState.value = AiStreamState.Error("Continue karte waqt timeout hua. Dobara Continue dabayein.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Coding continuation failed", e)
+                _codeState.value = AiStreamState.Error(formatUserFacingError(e))
+            }
+        }
+    }
+
+    fun retryCodingStudio() {
+        if (lastCodePrompt.isNotBlank()) {
+            runCodingStudio(lastCodePrompt, lastCodeLanguage, lastCodeMode, lastCodeDeep)
+        }
+    }
+
+    fun stopCodingStudio() {
+        activeCodeJob?.cancel()
+        activeCodeJob = null
+        _codeState.value = AiStreamState.Idle
     }
 
     fun saveCodeSnippet(title: String, language: String, code: String, prompt: String = "") {

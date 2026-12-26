@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -22,14 +23,21 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -46,6 +54,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -61,6 +70,7 @@ import com.example.ui.components.SectionHeader
 import com.example.ui.theme.ErrorNeon
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.LocalNeonAccent
+import com.example.ui.theme.NeonAmber
 import com.example.ui.theme.NeonEmerald
 import com.example.ui.theme.ObsidianDeep
 import com.example.ui.theme.TextPrimary
@@ -70,7 +80,9 @@ import com.example.util.MarkdownCodeParser
 import com.example.util.MessageSegment
 
 private val CODE_LANGUAGES = listOf(
-    "Kotlin", "Python", "JavaScript", "HTML/CSS", "Java", "C++", "SQL", "Bash", "Auto"
+    "Kotlin", "Jetpack Compose", "Python", "JavaScript", "TypeScript",
+    "HTML/CSS", "React", "Java", "C++", "C#", "Dart/Flutter",
+    "Go", "Rust", "PHP", "SQL", "Bash", "Auto"
 )
 
 @Composable
@@ -79,7 +91,10 @@ fun CodeStudioScreen(
     codeState: AiStreamState,
     lastResult: String,
     savedSnippets: List<CodeSnippetEntity>,
-    onGenerateCode: (prompt: String, language: String, mode: CodingMode) -> Unit,
+    onGenerateCode: (prompt: String, language: String, mode: CodingMode, deepThinking: Boolean) -> Unit,
+    onContinueCode: () -> Unit = {},
+    onRetryCode: () -> Unit = {},
+    onStopCode: () -> Unit = {},
     onVoiceToCode: ((String) -> Unit) -> Unit,
     onCopyCode: (String, String) -> Unit,
     onShareCode: (String, String) -> Unit,
@@ -88,13 +103,20 @@ fun CodeStudioScreen(
     modifier: Modifier = Modifier
 ) {
     val accent = LocalNeonAccent.current
+    val clipboard = LocalClipboardManager.current
     var promptText by remember { mutableStateOf("") }
     var selectedLang by remember { mutableStateOf("Kotlin") }
     var selectedMode by remember { mutableStateOf(CodingMode.GENERATE) }
+    var deepThinking by remember { mutableStateOf(false) }
 
     val parsedSegments = remember(lastResult) {
         MarkdownCodeParser.parseSegments(lastResult)
     }
+    val codeBlocks = remember(parsedSegments) {
+        parsedSegments.filterIsInstance<MessageSegment.Code>().map { it.block }
+    }
+    val isBusy = codeState is AiStreamState.Loading || codeState is AiStreamState.Streaming
+    val promptScrollState = rememberScrollState()
 
     LazyColumn(
         modifier = modifier
@@ -116,14 +138,14 @@ fun CodeStudioScreen(
                     color = TextPrimary
                 )
                 Text(
-                    text = "$assistantName high-speed coding engine · Build, fix, optimize & save",
+                    text = "$assistantName full-project coding engine · Long prompts, auto-continue & fix",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
             }
         }
 
-        // Mode Pills
+        // Mode Pills + Deep/Fast Toggle
         item {
             Row(
                 modifier = Modifier
@@ -132,6 +154,25 @@ fun CodeStudioScreen(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                GlassPill(
+                    selected = deepThinking,
+                    accentColor = NeonAmber,
+                    onClick = { deepThinking = !deepThinking },
+                    modifier = Modifier.testTag("toggle_deep_coding_pill")
+                ) {
+                    Icon(
+                        imageVector = if (deepThinking) Icons.Rounded.Psychology else Icons.Rounded.Speed,
+                        contentDescription = stringResource(R.string.cd_toggle_deep_mode),
+                        tint = if (deepThinking) NeonAmber else NeonEmerald,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = if (deepThinking) "Deep" else "Fast",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = if (deepThinking) NeonAmber else NeonEmerald
+                    )
+                }
+
                 CodingMode.entries.forEach { mode ->
                     GlassPill(
                         selected = selectedMode == mode,
@@ -185,19 +226,20 @@ fun CodeStudioScreen(
             }
         }
 
-        // Prompt Input Card
+        // Expandable Scrollable Prompt Input Card (Built for Massive Prompts)
         item {
             GlassCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = 680.dp),
-                highlighted = codeState is AiStreamState.Loading || codeState is AiStreamState.Streaming
+                highlighted = isBusy
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(112.dp)
+                            .heightIn(min = 128.dp, max = 260.dp)
+                            .verticalScroll(promptScrollState)
                     ) {
                         if (promptText.isEmpty()) {
                             Text(
@@ -215,7 +257,8 @@ fun CodeStudioScreen(
                             ),
                             cursorBrush = SolidColor(accent.primary),
                             modifier = Modifier
-                                .fillMaxSize()
+                                .fillMaxWidth()
+                                .heightIn(min = 120.dp)
                                 .testTag("code_prompt_input")
                         )
                     }
@@ -224,6 +267,32 @@ fun CodeStudioScreen(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "${promptText.length} chars · ${if (deepThinking) "Deep check" else "Fast build"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextTertiary
+                        )
+                        if (promptText.isNotEmpty()) {
+                            Text(
+                                text = "Clear",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = accent.primary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { promptText = "" }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .testTag("clear_code_prompt_button")
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         GlassPill(
                             onClick = {
@@ -247,44 +316,80 @@ fun CodeStudioScreen(
                             )
                         }
 
-                        val canRun = promptText.isNotBlank() && codeState !is AiStreamState.Loading
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(
-                                    if (canRun) Brush.linearGradient(listOf(accent.primary, accent.secondary))
-                                    else Brush.linearGradient(listOf(Color.White.copy(alpha = 0.1f), Color.White.copy(alpha = 0.05f)))
-                                )
-                                .clickable(enabled = canRun) {
-                                    onGenerateCode(promptText, selectedLang, selectedMode)
+                        GlassPill(
+                            onClick = {
+                                val pasted = clipboard.getText()?.text.orEmpty()
+                                if (pasted.isNotBlank()) {
+                                    promptText = if (promptText.isBlank()) pasted
+                                    else "$promptText\n\n$pasted"
                                 }
-                                .padding(horizontal = 20.dp, vertical = 12.dp)
-                                .testTag("run_code_ai_button"),
-                            contentAlignment = Alignment.Center
+                            },
+                            modifier = Modifier.testTag("paste_code_prompt_button")
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            Icon(
+                                imageVector = Icons.Rounded.ContentPaste,
+                                contentDescription = stringResource(R.string.cd_paste_prompt),
+                                tint = accent.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.action_paste),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TextPrimary
+                            )
+                        }
+
+                        if (isBusy) {
+                            GlassPill(
+                                selected = true,
+                                accentColor = ErrorNeon,
+                                onClick = onStopCode,
+                                modifier = Modifier.testTag("stop_code_button")
                             ) {
-                                if (codeState is AiStreamState.Loading) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp,
-                                        color = ObsidianDeep
+                                Icon(
+                                    imageVector = Icons.Rounded.Stop,
+                                    contentDescription = stringResource(R.string.cd_stop_voice),
+                                    tint = ErrorNeon,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "Stop",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = ErrorNeon
+                                )
+                            }
+                        } else {
+                            val canRun = promptText.isNotBlank()
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (canRun) Brush.linearGradient(listOf(accent.primary, accent.secondary))
+                                        else Brush.linearGradient(listOf(Color.White.copy(alpha = 0.1f), Color.White.copy(alpha = 0.05f)))
                                     )
-                                } else {
+                                    .clickable(enabled = canRun) {
+                                        onGenerateCode(promptText, selectedLang, selectedMode, deepThinking)
+                                    }
+                                    .padding(horizontal = 20.dp, vertical = 12.dp)
+                                    .testTag("run_code_ai_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
                                     Icon(
                                         imageVector = Icons.Rounded.AutoAwesome,
                                         contentDescription = null,
                                         tint = if (canRun) ObsidianDeep else TextTertiary,
                                         modifier = Modifier.size(16.dp)
                                     )
+                                    Text(
+                                        text = "${selectedMode.label} Code",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (canRun) ObsidianDeep else TextTertiary
+                                    )
                                 }
-                                Text(
-                                    text = "${selectedMode.label} Code",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = if (canRun) ObsidianDeep else TextTertiary
-                                )
                             }
                         }
                     }
@@ -292,7 +397,37 @@ fun CodeStudioScreen(
             }
         }
 
-        // Error state
+        // Loading indicator when awaiting first streamed token
+        if (codeState is AiStreamState.Loading) {
+            item {
+                GlassCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 680.dp),
+                    highlighted = true,
+                    contentPadding = 14.dp
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = accent.primary
+                        )
+                        Text(
+                            text = if (deepThinking) "Deep analyzing full prompt & checking edge cases…"
+                            else "Building complete copy-ready code…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextPrimary
+                        )
+                    }
+                }
+            }
+        }
+
+        // Error state with Retry & Continue
         if (codeState is AiStreamState.Error) {
             item {
                 GlassCard(
@@ -301,24 +436,147 @@ fun CodeStudioScreen(
                         .widthIn(max = 680.dp),
                     accentBorder = ErrorNeon
                 ) {
-                    Text(
-                        text = codeState.message,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = ErrorNeon
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = codeState.message,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = ErrorNeon
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (lastResult.isNotBlank()) {
+                                GlassPill(
+                                    accentColor = NeonEmerald,
+                                    onClick = onContinueCode,
+                                    modifier = Modifier.testTag("error_continue_code_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PlayArrow,
+                                        contentDescription = stringResource(R.string.cd_continue_code),
+                                        tint = NeonEmerald,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.action_continue),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = NeonEmerald
+                                    )
+                                }
+                            }
+                            GlassPill(
+                                accentColor = accent.primary,
+                                onClick = onRetryCode,
+                                modifier = Modifier.testTag("retry_code_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = stringResource(R.string.cd_retry_command),
+                                    tint = accent.primary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.action_retry),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = accent.primary
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        // Live Output Section
+        // Live Output Section + Power Actions (Continue / Copy All / Fix Errors)
         if (parsedSegments.isNotEmpty()) {
             item {
-                SectionHeader(
-                    title = if (codeState is AiStreamState.Streaming) "Streaming Output" else "Generated Output",
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .widthIn(max = 680.dp)
-                )
+                        .widthIn(max = 680.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SectionHeader(
+                        title = if (codeState is AiStreamState.Streaming) "Streaming Output" else "Generated Output"
+                    )
+                    if (!isBusy) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            GlassPill(
+                                accentColor = NeonEmerald,
+                                onClick = onContinueCode,
+                                modifier = Modifier.testTag("continue_code_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = stringResource(R.string.cd_continue_code),
+                                    tint = NeonEmerald,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.action_continue),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = NeonEmerald
+                                )
+                            }
+                            if (codeBlocks.isNotEmpty()) {
+                                GlassPill(
+                                    accentColor = accent.primary,
+                                    onClick = {
+                                        val all = codeBlocks.joinToString("\n\n") { block ->
+                                            "// === ${block.language.uppercase()} ===\n${block.code}"
+                                        }
+                                        onCopyCode("all_code", all)
+                                    },
+                                    modifier = Modifier.testTag("copy_all_code_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ContentCopy,
+                                        contentDescription = stringResource(R.string.cd_copy_all_code),
+                                        tint = accent.primary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.action_copy_all),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = accent.primary
+                                    )
+                                }
+                                GlassPill(
+                                    accentColor = NeonAmber,
+                                    onClick = {
+                                        val all = codeBlocks.joinToString("\n\n") { it.code }
+                                        selectedMode = CodingMode.DEBUG
+                                        onGenerateCode(
+                                            "Audit this code strictly for any compile/runtime errors, missing imports, null-safety issues, or edge cases and output the complete fixed version:\n\n$all",
+                                            selectedLang,
+                                            CodingMode.DEBUG,
+                                            true
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("audit_fix_code_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.BugReport,
+                                        contentDescription = stringResource(R.string.cd_fix_errors),
+                                        tint = NeonAmber,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.action_fix_errors),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = NeonAmber
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
             items(parsedSegments.size) { index ->
                 val seg = parsedSegments[index]
@@ -365,14 +623,14 @@ fun CodeStudioScreen(
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            text = "Try a quick coding prompt",
+                            text = "Try a big or quick coding prompt",
                             style = MaterialTheme.typography.titleMedium,
                             color = TextPrimary
                         )
                         val starters = listOf(
-                            "Build a responsive login screen in Jetpack Compose",
-                            "Write a fast Python web scraper with error handling",
-                            "Create a modern animated glassmorphism navbar in HTML/CSS"
+                            "Build a complete multi-file Jetpack Compose notes app with search, dark theme & state management",
+                            "Write a complete Python FastAPI + SQLite REST backend with auth, validation & error handling",
+                            "Create a modern responsive portfolio website in HTML/CSS/JS with animations & contact form"
                         )
                         starters.forEach { sample ->
                             Box(

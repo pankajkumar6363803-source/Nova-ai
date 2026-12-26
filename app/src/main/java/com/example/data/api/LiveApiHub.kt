@@ -43,14 +43,15 @@ class LiveApiHub {
 
     private val client = OkHttpClient.Builder()
         .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
-        .writeTimeout(4, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .writeTimeout(6, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .followRedirects(true)
         .build()
 
     private val responseCache = ConcurrentHashMap<String, CacheEntry>()
+    private val staleCache = ConcurrentHashMap<String, String>()
     private val geoCache = ConcurrentHashMap<String, GeoPlace>()
 
     private data class GeoPlace(val lat: Double, val lon: Double, val name: String, val country: String)
@@ -62,7 +63,7 @@ class LiveApiHub {
     private val ultra3 = UltraServicesPack3(client)
     private val ultra4 = UltraServicesPack4(client)
 
-    private fun getJson(url: String, ttlMs: Long = 90_000L): String? {
+    private fun getJson(url: String, ttlMs: Long = 120_000L): String? {
         val now = System.currentTimeMillis()
         responseCache[url]?.let { cached ->
             if (cached.expiresAtMs > now) return cached.body
@@ -75,16 +76,19 @@ class LiveApiHub {
                 .get()
                 .build()
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val body = resp.body?.string() ?: return null
-                if (ttlMs > 0 && responseCache.size < 200) {
+                if (!resp.isSuccessful) return staleCache[url]
+                val body = resp.body?.string() ?: return staleCache[url]
+                if (ttlMs > 0 && responseCache.size < 250) {
                     responseCache[url] = CacheEntry(body, now + ttlMs)
+                }
+                if (staleCache.size < 250) {
+                    staleCache[url] = body
                 }
                 body
             }
         } catch (e: Exception) {
-            Log.w(TAG, "GET failed for $url", e)
-            null
+            Log.w(TAG, "GET failed for $url; checking stale cache", e)
+            staleCache[url]
         }
     }
 
