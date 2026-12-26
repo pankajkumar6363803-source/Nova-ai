@@ -16,9 +16,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -76,6 +78,36 @@ fun AnimatedCosmicBackground(
                 )
             )
     ) {
+        // Cached static cyber grid & horizon arc so lines aren't recomputed every animation frame
+        Spacer(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawWithCache {
+                    val w = size.width
+                    val h = size.height
+                    val step = 72.dp.toPx()
+                    val gridColor = Color.White.copy(alpha = 0.028f)
+                    val arcColor = accent.primary.copy(alpha = 0.06f)
+                    onDrawBehind {
+                        var x = 0f
+                        while (x < w) {
+                            drawLine(gridColor, Offset(x, 0f), Offset(x, h), strokeWidth = 1f)
+                            x += step
+                        }
+                        var y = 0f
+                        while (y < h) {
+                            drawLine(gridColor, Offset(0f, y), Offset(w, y), strokeWidth = 1f)
+                            y += step
+                        }
+                        drawCircle(
+                            color = arcColor,
+                            radius = w * 0.9f,
+                            center = Offset(w * 0.5f, -w * 0.45f),
+                            style = Stroke(width = 1.5f)
+                        )
+                    }
+                }
+        )
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
@@ -123,28 +155,6 @@ fun AnimatedCosmicBackground(
                 ),
                 radius = w * 0.62f,
                 center = orb3Center
-            )
-
-            // Subtle cyber perspective grid
-            val step = 72.dp.toPx()
-            val gridColor = Color.White.copy(alpha = 0.028f)
-            var x = 0f
-            while (x < w) {
-                drawLine(gridColor, Offset(x, 0f), Offset(x, h), strokeWidth = 1f)
-                x += step
-            }
-            var y = 0f
-            while (y < h) {
-                drawLine(gridColor, Offset(0f, y), Offset(w, y), strokeWidth = 1f)
-                y += step
-            }
-
-            // Faint upper horizon arc
-            drawCircle(
-                color = accent.primary.copy(alpha = 0.06f),
-                radius = w * 0.9f,
-                center = Offset(w * 0.5f, -w * 0.45f),
-                style = Stroke(width = 1.5f)
             )
         }
         content()

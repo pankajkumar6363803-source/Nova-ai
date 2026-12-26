@@ -3,6 +3,7 @@ package com.example.data.ai
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import com.example.data.autonomy.SelfModificationEngine
 import com.example.data.files.AttachmentKind
 import com.example.data.files.PreparedAttachment
 import com.example.data.model.AssistantSettings
@@ -51,9 +52,11 @@ private const val BALANCED_MODEL = "gemini-3.8-flash"    // Supports LOW/MEDIUM/
 private const val SMART_MODEL = "gemini-4-hydrogen"      // Supports LOW/MEDIUM/HIGH (NEVER MINIMAL)
 
 // First-token watchdog timeouts (NOT whole-stream timeouts!):
-// Once token #1 arrives, streaming stays alive as long as chunks arrive within IDLE_CHUNK_TIMEOUT_MS.
-private val CHAT_FIRST_TOKEN_MS = longArrayOf(10_000L, 12_000L, 15_000L)
-private val CODING_FIRST_TOKEN_MS = longArrayOf(18_000L, 20_000L, 18_000L)
+// Cold 4G + reCAPTCHA App Check attestation can take 12-20s on the first call, while
+// fast connections still emit token #1 in ~1s without waiting for this limit.
+private val CHAT_FIRST_TOKEN_MS = longArrayOf(20_000L, 25_000L, 30_000L)
+private val CODING_FIRST_TOKEN_MS = longArrayOf(25_000L, 30_000L, 30_000L)
+private const val UNARY_FALLBACK_TIMEOUT_MS = 25_000L
 private const val IDLE_CHUNK_TIMEOUT_MS = 25_000L
 private const val MODEL_QUOTA_COOLDOWN_MS = 45_000L
 private const val MAX_AUTO_CONTINUE_PASSES = 4
@@ -79,6 +82,10 @@ private val HINGLISH_BUILD_REGEX = Regex(
     "\\b(banao|banado|likh\\s*do|likho|fix\\s*karo|debug\\s*karo|complete|full\\s+app|poora|pura|step\\s*by\\s*step)\\b",
     RegexOption.IGNORE_CASE
 )
+private val SELF_EVOLUTION_REGEX = Regex(
+    "(khud|apna\\s+(?:naam|theme|color|rang|voice|avatar|hologram|error|app)|self[-\\s]?(?:heal|fix|config|upgrade|modify)|mini[-\\s]?app|tracker|checklist|widget|shortcut|auto[-\\s]?heal|upgrade\\s+app|rename\\s+yourself)",
+    RegexOption.IGNORE_CASE
+)
 private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "unavailable",
     "overloaded",
@@ -97,7 +104,8 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
 
 data class ParsedAiReply(
     val cleanText: String,
-    val actionJson: String?
+    val actionJson: String?,
+    val selfConfigJson: String? = null
 )
 
 class NovaAiRepository {
@@ -120,7 +128,7 @@ class NovaAiRepository {
         val savedAtMs: Long
     )
 
-    private class StreamStallException(message: String) : IOException(message)
+    class StreamStallException(message: String) : IOException(message)
 
     private val modelCache = ConcurrentHashMap<ModelKey, GenerativeModel>()
     val customClient = CustomEndpointClient()
@@ -138,6 +146,14 @@ class NovaAiRepository {
             return null
         }
         entry.text
+    }
+
+    fun resetCooldownsAndCache() {
+        modelCooldownUntilMs.clear()
+        synchronized(responseCache) {
+            responseCache.clear()
+        }
+        lastFailureDetail = null
     }
 
     private fun putCachedResponse(key: String, text: String) {
@@ -198,7 +214,10 @@ class NovaAiRepository {
             - After code, add at most 2–3 short lines explaining how to run/use it or any required dependency.
             - For real phone actions ONLY, append ONE line at the end: [ACTION:{"type":"..."}]
               Types: flashlight_on, flashlight_off, open_camera, battery, open_app(target:youtube|chrome|maps|whatsapp|calculator|playstore|settings), open_settings(target:wifi|bluetooth|display|sound|battery|general), set_alarm(hour,minute,label), set_timer(seconds,label), dial(target), sms(target,message), web_search(target), open_url(target), volume(value:0-100).
-            - Never emit [ACTION:...] for Q&A or coding requests.
+            - For autonomous self-changes (renaming yourself, changing theme/hologram/language/persona/voice, adding a shortcut, building a live Mini-App tracker/checklist/widget/note, running auto-heal, or checking APK upgrade), append ONE JSON line at the end:
+              [SELF_CONFIG:{"assistantName":"...","userTitle":"...","neonAccent":"cyan|violet|emerald|amber|rose","hologramStyle":"orbital|lattice|prism","languageMode":"hinglish|hindi|english","personaStyle":"friendly|jarvis|coder|energetic","voicePreset":"natural|deep|warm|cyber|fast","addShortcut":{"trigger":"...","action":"..."},"createMiniApp":{"title":"...","kind":"counter|checklist|live_widget|note","unit":"...","target":8,"items":["..."],"command":"..."},"runAutoHeal":true,"checkUpdate":true}]
+              Only include fields relevant to the user's request. Note honestly that live behaviors, Mini-Apps, themes, shortcuts, and healing apply immediately on-device, whereas compiled APK binary upgrades come from GitHub Releases.
+            - Never emit [ACTION:...] or [SELF_CONFIG:...] for normal Q&A.
         """.trimIndent()
     }
 
@@ -472,8 +491,8 @@ class NovaAiRepository {
 
     private fun fastChatRotation(): List<ModelSpec> = listOf(
         ModelSpec(FAST_MODEL, ThinkingLevel.MINIMAL, LITE_MAX_TOKENS),
-        ModelSpec(BALANCED_MODEL, ThinkingLevel.LOW, FLASH_CODING_MAX_TOKENS),
-        ModelSpec(SMART_MODEL, ThinkingLevel.LOW, HYDROGEN_CODING_MAX_TOKENS)
+        ModelSpec(SMART_MODEL, ThinkingLevel.LOW, HYDROGEN_CODING_MAX_TOKENS),
+        ModelSpec(BALANCED_MODEL, ThinkingLevel.LOW, FLASH_CODING_MAX_TOKENS)
     )
 
     private fun buildUserContent(
@@ -506,8 +525,9 @@ class NovaAiRepository {
         val hasBinaryAttachment = attachment?.inlineBitmap != null || attachment?.inlineBytes != null
         val isTextOrCodeAttachment = attachment?.meta?.kind == AttachmentKind.TEXT_CODE
         val needsHeavyCoding = isComplexCodingQuery(cleanPrompt) || isTextOrCodeAttachment
+        val needsSelfEvolution = SELF_EVOLUTION_REGEX.containsMatchIn(cleanPrompt)
         val hasAttachment = attachment != null
-        val systemInstruction = buildSystemPrompt(settings, compact = !needsHeavyCoding && !hasAttachment)
+        val systemInstruction = buildSystemPrompt(settings, compact = !needsHeavyCoding && !needsSelfEvolution && !hasAttachment)
 
         val cacheKey = if (!hasAttachment && (history.isEmpty() || (needsHeavyCoding && cleanPrompt.length > 60))) {
             "chat|${settings.languageMode.id}|$needsHeavyCoding|${cleanPrompt.lowercase()}"
@@ -591,40 +611,65 @@ class NovaAiRepository {
         val accumulated = StringBuilder()
         var finishReason: FinishReason? = null
 
-        runWithFreeModelRotation(
-            specs = specs,
-            systemInstruction = systemInstruction,
-            requestedTokens = outputTokens,
-            firstTokenTimeoutsMs = firstTokenTimeouts
-        ) { model, firstTokenMs ->
-            accumulated.clear()
-            finishReason = null
-            val stream = if (hasAttachment) {
-                val userContent = buildUserContent(effectiveTextPrompt, attachment)
-                if (formattedHistory.isEmpty()) {
-                    model.generateContentStream(userContent)
+        try {
+            runWithFreeModelRotation(
+                specs = specs,
+                systemInstruction = systemInstruction,
+                requestedTokens = outputTokens,
+                firstTokenTimeoutsMs = firstTokenTimeouts
+            ) { model, firstTokenMs ->
+                accumulated.clear()
+                finishReason = null
+                val stream = if (hasAttachment) {
+                    val userContent = buildUserContent(effectiveTextPrompt, attachment)
+                    if (formattedHistory.isEmpty()) {
+                        model.generateContentStream(userContent)
+                    } else {
+                        val chat = model.startChat(history = formattedHistory)
+                        chat.sendMessageStream(userContent)
+                    }
+                } else if (formattedHistory.isEmpty()) {
+                    model.generateContentStream(effectiveTextPrompt)
                 } else {
                     val chat = model.startChat(history = formattedHistory)
-                    chat.sendMessageStream(userContent)
+                    chat.sendMessageStream(effectiveTextPrompt)
                 }
-            } else if (formattedHistory.isEmpty()) {
-                model.generateContentStream(effectiveTextPrompt)
-            } else {
-                val chat = model.startChat(history = formattedHistory)
-                chat.sendMessageStream(effectiveTextPrompt)
-            }
-            collectStreamWithWatchdog(
-                stream = stream,
-                firstTokenTimeoutMs = firstTokenMs,
-                idleTimeoutMs = IDLE_CHUNK_TIMEOUT_MS
-            ) { chunk ->
-                chunk.candidates.firstOrNull()?.finishReason?.let { finishReason = it }
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    accumulated.append(delta)
-                    emit(accumulated.toString())
+                collectStreamWithWatchdog(
+                    stream = stream,
+                    firstTokenTimeoutMs = firstTokenMs,
+                    idleTimeoutMs = IDLE_CHUNK_TIMEOUT_MS
+                ) { chunk ->
+                    chunk.candidates.firstOrNull()?.finishReason?.let { finishReason = it }
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        accumulated.append(delta)
+                        emit(accumulated.toString())
+                    }
                 }
             }
+        } catch (stall: StreamStallException) {
+            if (accumulated.isNotEmpty()) {
+                throw stall
+            }
+            // Fallback to unary non-streaming generateContent in case carrier proxy buffers SSE streams.
+            Log.w(TAG, "Streaming stalled; attempting unary generateContent fallback", stall)
+            val unaryModel = getOrCreateModel(specs.first(), systemInstruction, outputTokens)
+            val unaryResp = withTimeout(UNARY_FALLBACK_TIMEOUT_MS) {
+                if (hasAttachment) {
+                    val userContent = buildUserContent(effectiveTextPrompt, attachment)
+                    if (formattedHistory.isEmpty()) unaryModel.generateContent(userContent)
+                    else unaryModel.startChat(history = formattedHistory).sendMessage(userContent)
+                } else if (formattedHistory.isEmpty()) {
+                    unaryModel.generateContent(effectiveTextPrompt)
+                } else {
+                    unaryModel.startChat(history = formattedHistory).sendMessage(effectiveTextPrompt)
+                }
+            }
+            val unaryText = unaryResp.text.orEmpty()
+            if (unaryText.isBlank()) throw stall
+            unaryResp.candidates.firstOrNull()?.finishReason?.let { finishReason = it }
+            accumulated.append(unaryText)
+            emit(unaryText)
         }
 
         var currentText = accumulated.toString()
@@ -735,26 +780,43 @@ class NovaAiRepository {
         var finishReason: FinishReason? = null
 
         val firstPass = StringBuilder()
-        runWithFreeModelRotation(
-            specs = codingRotation(deepThinking, lowBandwidth),
-            systemInstruction = systemInstruction,
-            requestedTokens = HYDROGEN_CODING_MAX_TOKENS,
-            firstTokenTimeoutsMs = CODING_FIRST_TOKEN_MS
-        ) { model, firstTokenMs ->
-            firstPass.clear()
-            finishReason = null
-            collectStreamWithWatchdog(
-                stream = model.generateContentStream(fullPrompt),
-                firstTokenTimeoutMs = firstTokenMs,
-                idleTimeoutMs = IDLE_CHUNK_TIMEOUT_MS
-            ) { chunk ->
-                chunk.candidates.firstOrNull()?.finishReason?.let { finishReason = it }
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    firstPass.append(delta)
-                    emit(firstPass.toString())
+        try {
+            runWithFreeModelRotation(
+                specs = codingRotation(deepThinking, lowBandwidth),
+                systemInstruction = systemInstruction,
+                requestedTokens = HYDROGEN_CODING_MAX_TOKENS,
+                firstTokenTimeoutsMs = CODING_FIRST_TOKEN_MS
+            ) { model, firstTokenMs ->
+                firstPass.clear()
+                finishReason = null
+                collectStreamWithWatchdog(
+                    stream = model.generateContentStream(fullPrompt),
+                    firstTokenTimeoutMs = firstTokenMs,
+                    idleTimeoutMs = IDLE_CHUNK_TIMEOUT_MS
+                ) { chunk ->
+                    chunk.candidates.firstOrNull()?.finishReason?.let { finishReason = it }
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        firstPass.append(delta)
+                        emit(firstPass.toString())
+                    }
                 }
             }
+        } catch (stall: StreamStallException) {
+            if (firstPass.isNotEmpty()) {
+                throw stall
+            }
+            Log.w(TAG, "Coding stream stalled; attempting unary fallback", stall)
+            val fallbackSpec = codingRotation(false, true).last()
+            val unaryModel = getOrCreateModel(fallbackSpec, systemInstruction, HYDROGEN_CODING_MAX_TOKENS)
+            val unaryResp = withTimeout(35_000L) {
+                unaryModel.generateContent(fullPrompt)
+            }
+            val unaryText = unaryResp.text.orEmpty()
+            if (unaryText.isBlank()) throw stall
+            unaryResp.candidates.firstOrNull()?.finishReason?.let { finishReason = it }
+            firstPass.append(unaryText)
+            emit(unaryText)
         }
         currentText = firstPass.toString()
 
@@ -884,7 +946,7 @@ class NovaAiRepository {
         lines += when {
             acMs > 0 -> "App Check: OK (${acMs}ms)"
             !acErr.isNullOrBlank() -> "App Check: ERROR ($acErr)"
-            else -> "App Check: Waiting…"
+            else -> "App Check: Pending (fetching with request…)"
         }
 
         val startMs = SystemClock.elapsedRealtime()
@@ -894,14 +956,18 @@ class NovaAiRepository {
                 systemInstruction = "Reply strictly with OK",
                 requestedTokens = 16
             )
-            val reply = withTimeout(12_000L) {
+            val reply = withTimeout(22_000L) {
                 model.generateContent("hi").text.orEmpty().trim()
             }
             val elapsed = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
             lines += "Cloud ($FAST_MODEL): OK (${elapsed}ms) → \"${reply.take(20)}\""
         } catch (e: Exception) {
             val elapsed = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
-            lines += "Cloud ($FAST_MODEL): FAIL (${elapsed}ms) → ${e.localizedMessage.orEmpty().take(120)}"
+            val postErr = lastAppCheckError
+            if (!postErr.isNullOrBlank() && acErr.isNullOrBlank()) {
+                lines += "App Check post-call: $postErr"
+            }
+            lines += "Cloud ($FAST_MODEL): FAIL (${elapsed}ms) → ${e.localizedMessage.orEmpty().take(140)}"
         }
         lines.joinToString("\n")
     }
@@ -920,12 +986,21 @@ class NovaAiRepository {
     }
 
     fun parseActionTag(raw: String): ParsedAiReply {
-        if (!raw.contains("[ACTION:")) {
-            return ParsedAiReply(cleanText = raw.trim(), actionJson = null)
+        val (withoutSelfConfig, selfConfigJson) = SelfModificationEngine.extractSelfConfigJson(raw)
+        if (!withoutSelfConfig.contains("[ACTION:")) {
+            return ParsedAiReply(
+                cleanText = withoutSelfConfig,
+                actionJson = null,
+                selfConfigJson = selfConfigJson
+            )
         }
-        val match = ACTION_TAG_REGEX.find(raw)
+        val match = ACTION_TAG_REGEX.find(withoutSelfConfig)
         val actionJson = match?.groupValues?.getOrNull(1)
-        val clean = raw.replace(ACTION_TAG_REGEX, "").trim()
-        return ParsedAiReply(cleanText = clean, actionJson = actionJson)
+        val clean = withoutSelfConfig.replace(ACTION_TAG_REGEX, "").trim()
+        return ParsedAiReply(
+            cleanText = clean,
+            actionJson = actionJson,
+            selfConfigJson = selfConfigJson
+        )
     }
 }

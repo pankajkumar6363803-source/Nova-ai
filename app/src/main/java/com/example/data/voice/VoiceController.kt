@@ -73,10 +73,15 @@ class VoiceController(private val context: Context) {
     private var currentOnError: ((String) -> Unit)? = null
 
     init {
-        initTts()
+        // Defer TTS service IPC binding past first frame so startup sync completes well under 1000ms.
+        scope.launch {
+            delay(400L)
+            if (tts == null) initTts()
+        }
     }
 
     private fun initTts() {
+        if (tts != null) return
         try {
             tts = TextToSpeech(appContext) { status ->
                 if (status == TextToSpeech.SUCCESS) {
@@ -360,7 +365,10 @@ class VoiceController(private val context: Context) {
         isLast: Boolean
     ) {
         if (!settings.autoSpeak || settings.voiceEngineMode != VoiceEngineMode.SYSTEM_TTS) return
-        val engine = tts ?: return
+        val engine = tts ?: run {
+            initTts()
+            return
+        }
         if (!ttsReady) return
         val clean = cleanForSpeech(sentence)
         if (clean.isBlank() && !isLast) return
@@ -376,7 +384,10 @@ class VoiceController(private val context: Context) {
      * into smooth sentence-aware sequential TTS utterances.
      */
     private fun speakWithSystemTts(cleanText: String, settings: AssistantSettings) {
-        val engine = tts ?: return
+        val engine = tts ?: run {
+            initTts()
+            return
+        }
         if (!ttsReady) return
 
         applySettings(settings)

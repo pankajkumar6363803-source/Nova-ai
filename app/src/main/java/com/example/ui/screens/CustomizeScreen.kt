@@ -58,6 +58,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.autonomy.AutoHealReport
+import com.example.data.autonomy.OtaReleaseInfo
+import com.example.data.autonomy.SelfHealingManager
 import com.example.data.model.AssistantSettings
 import com.example.data.model.AvatarState
 import com.example.data.model.HologramStyle
@@ -72,6 +75,7 @@ import com.example.ui.components.GlassCard
 import com.example.ui.components.GlassPill
 import com.example.ui.components.HologramAvatar
 import com.example.ui.components.SectionHeader
+import com.example.ui.components.SelfEvolutionCard
 import com.example.ui.theme.ErrorNeon
 import com.example.ui.theme.LocalNeonAccent
 import com.example.ui.theme.NeonEmerald
@@ -104,6 +108,20 @@ fun CustomizeScreen(
     diagnosticsStatus: String? = null,
     isRunningDiagnostics: Boolean = false,
     onRunDiagnostics: () -> Unit = {},
+    lastCrash: Pair<String, String>? = null,
+    recentIssues: List<String> = emptyList(),
+    autoHealReport: AutoHealReport? = null,
+    isAutoHealing: Boolean = false,
+    githubRepoSlug: String = SelfHealingManager.DEFAULT_GITHUB_REPO,
+    otaRelease: OtaReleaseInfo? = null,
+    otaError: String? = null,
+    isCheckingOta: Boolean = false,
+    onRunAutoHeal: () -> Unit = {},
+    onDiagnoseCrashInStudio: () -> Unit = {},
+    onDismissCrash: () -> Unit = {},
+    onClearIssues: () -> Unit = {},
+    onCheckOtaUpgrade: (String) -> Unit = {},
+    onOpenOtaUrl: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val accent = LocalNeonAccent.current
@@ -219,6 +237,26 @@ fun CustomizeScreen(
                 diagnosticsStatus = diagnosticsStatus,
                 isRunningDiagnostics = isRunningDiagnostics,
                 onRunDiagnostics = onRunDiagnostics
+            )
+        }
+
+        // Autonomous Self-Heal, Crash Studio Patcher & OTA APK Upgrade
+        item {
+            SelfEvolutionCard(
+                lastCrash = lastCrash,
+                recentIssues = recentIssues,
+                autoHealReport = autoHealReport,
+                isAutoHealing = isAutoHealing,
+                githubRepoSlug = githubRepoSlug,
+                otaRelease = otaRelease,
+                otaError = otaError,
+                isCheckingOta = isCheckingOta,
+                onRunAutoHeal = onRunAutoHeal,
+                onDiagnoseCrashInStudio = onDiagnoseCrashInStudio,
+                onDismissCrash = onDismissCrash,
+                onClearIssues = onClearIssues,
+                onCheckOtaUpgrade = onCheckOtaUpgrade,
+                onOpenOtaUrl = onOpenOtaUrl
             )
         }
 

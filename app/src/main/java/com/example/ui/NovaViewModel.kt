@@ -8,6 +8,12 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.ai.NovaAiRepository
 import com.example.data.api.LiveApiHub
+import com.example.data.autonomy.AutoHealReport
+import com.example.data.autonomy.InstantSelfCommand
+import com.example.data.autonomy.OtaReleaseInfo
+import com.example.data.autonomy.SelfConfigOutcome
+import com.example.data.autonomy.SelfHealingManager
+import com.example.data.autonomy.SelfModificationEngine
 import com.example.data.device.DeviceActionExecutor
 import com.example.data.device.NetworkStatusHelper
 import com.example.data.files.FileAttachmentProcessor
@@ -15,6 +21,7 @@ import com.example.data.files.PendingAttachment
 import com.example.data.files.PreparedAttachment
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.CodeSnippetEntity
+import com.example.data.local.MiniAppEntity
 import com.example.data.local.NovaDatabase
 import com.example.data.local.NovaLocalRepository
 import com.example.data.local.QuickCommandEntity
@@ -65,6 +72,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     val quickCommands: StateFlow<List<QuickCommandEntity>> = localRepo.quickCommands
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val miniApps: StateFlow<List<MiniAppEntity>> = localRepo.miniApps
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val isListening: StateFlow<Boolean> = voiceController.isListening
     val isSpeaking: StateFlow<Boolean> = voiceController.isSpeaking
     val isRecordingVoice: StateFlow<Boolean> = voiceController.isRecordingVoice
@@ -86,7 +96,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val _lastCodeResult = MutableStateFlow("")
     val lastCodeResult: StateFlow<String> = _lastCodeResult.asStateFlow()
 
-    private val _telemetry = MutableStateFlow(deviceExecutor.getTelemetry())
+    private val _telemetry = MutableStateFlow(DeviceTelemetry())
     val telemetry: StateFlow<DeviceTelemetry> = _telemetry.asStateFlow()
 
     private val _lastActionBanner = MutableStateFlow<DeviceActionResult?>(null)
@@ -112,6 +122,30 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _pendingAttachment = MutableStateFlow<PendingAttachment?>(null)
     val pendingAttachment: StateFlow<PendingAttachment?> = _pendingAttachment.asStateFlow()
+
+    private val _lastCrashInfo = MutableStateFlow<Pair<String, String>?>(null)
+    val lastCrashInfo: StateFlow<Pair<String, String>?> = _lastCrashInfo.asStateFlow()
+
+    private val _recentIssues = MutableStateFlow<List<String>>(emptyList())
+    val recentIssues: StateFlow<List<String>> = _recentIssues.asStateFlow()
+
+    private val _autoHealReport = MutableStateFlow<AutoHealReport?>(null)
+    val autoHealReport: StateFlow<AutoHealReport?> = _autoHealReport.asStateFlow()
+
+    private val _isAutoHealing = MutableStateFlow(false)
+    val isAutoHealing: StateFlow<Boolean> = _isAutoHealing.asStateFlow()
+
+    private val _githubRepoSlug = MutableStateFlow(SelfHealingManager.DEFAULT_GITHUB_REPO)
+    val githubRepoSlug: StateFlow<String> = _githubRepoSlug.asStateFlow()
+
+    private val _otaRelease = MutableStateFlow<OtaReleaseInfo?>(null)
+    val otaRelease: StateFlow<OtaReleaseInfo?> = _otaRelease.asStateFlow()
+
+    private val _otaError = MutableStateFlow<String?>(null)
+    val otaError: StateFlow<String?> = _otaError.asStateFlow()
+
+    private val _isCheckingOta = MutableStateFlow(false)
+    val isCheckingOta: StateFlow<Boolean> = _isCheckingOta.asStateFlow()
 
     private var activeAiJob: Job? = null
     private var activeCodeJob: Job? = null
@@ -141,9 +175,12 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AvatarState.IDLE)
 
     init {
-        refreshTelemetry()
-        refreshNetworkLabel()
         viewModelScope.launch(Dispatchers.IO) {
+            _telemetry.value = deviceExecutor.getTelemetry()
+            refreshNetworkLabel()
+            _lastCrashInfo.value = SelfHealingManager.getLastCrash(getApplication())
+            _recentIssues.value = SelfHealingManager.getRecentIssues(getApplication())
+            _githubRepoSlug.value = SelfHealingManager.getGitHubRepo(getApplication())
             aiRepo.warmModelInstances(settings.value)
         }
     }
@@ -307,6 +344,36 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     voiceController.speak(instantAction.spokenReply, currentSettings)
                     return@launch
                 }
+
+                // 2.2. Instant autonomous self-modification / self-heal / OTA check
+                when (val selfCmd = SelfModificationEngine.tryParseInstantSelfCommand(finalInput, currentSettings)) {
+                    is InstantSelfCommand.ApplyConfig -> {
+                        applySelfOutcome(selfCmd.outcome)
+                        val speedLabel = formatLatency(SystemClock.elapsedRealtime() - startedAtMs)
+                        val banner = SelfModificationEngine.toActionResult(selfCmd.outcome)
+                        _lastActionBanner.value = banner
+                        launch(Dispatchers.IO) {
+                            localRepo.addMessage(
+                                role = "assistant",
+                                content = selfCmd.outcome.spokenReply,
+                                actionTag = "${banner.summary} · $speedLabel",
+                                actionSuccess = true
+                            )
+                        }
+                        _aiState.value = AiStreamState.Idle
+                        voiceController.speak(selfCmd.outcome.spokenReply, settings.value)
+                        return@launch
+                    }
+                    InstantSelfCommand.RunAutoHeal -> {
+                        runAutoHeal(replyInChat = true)
+                        return@launch
+                    }
+                    InstantSelfCommand.CheckOtaUpgrade -> {
+                        checkOtaUpgrade(replyInChat = true)
+                        return@launch
+                    }
+                    null -> Unit
+                }
             } else {
                 finalInput = effectiveCommand
             }
@@ -387,7 +454,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         _aiState.value = AiStreamState.Streaming(preview)
 
                         // Speak completed sentences as soon as they arrive for ultra-fast voice feel.
-                        if (canStreamTts && !accumulated.contains("[ACTION") && !accumulated.contains("```")) {
+                        if (canStreamTts && !accumulated.contains("[ACTION") && !accumulated.contains("[SELF_CONFIG") && !accumulated.contains("```")) {
                             val remaining = preview.substring(spokenCursor.coerceAtMost(preview.length))
                             val boundary = findFirstSentenceEnd(remaining)
                             if (boundary > 0) {
@@ -408,9 +475,17 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 val parsed = aiRepo.parseActionTag(latestRaw)
-                val actionResult = parsed.actionJson?.let { json ->
+                val selfOutcome = parsed.selfConfigJson?.let { json ->
+                    SelfModificationEngine.applySelfConfigJson(json, settings.value)
+                }
+                if (selfOutcome != null) {
+                    applySelfOutcome(selfOutcome)
+                }
+
+                val deviceResult = parsed.actionJson?.let { json ->
                     deviceExecutor.executeActionJson(json)
                 }
+                val actionResult = deviceResult ?: selfOutcome?.let { SelfModificationEngine.toActionResult(it) }
                 if (actionResult != null) {
                     refreshTelemetry()
                     _lastActionBanner.value = actionResult
@@ -462,12 +537,22 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "AI reply timed out", e)
+                recordIssue("ChatTimeout", e.localizedMessage ?: "Cloud reply timed out")
                 lastObservedSlowMs = SystemClock.elapsedRealtime()
                 _networkLabel.value = "Weak Net"
-                val detail = aiRepo.lastFailureDetail?.let { " ($it)" }
-                    ?: com.example.lastAppCheckError?.let { " (App Check: $it)" }
-                    ?: ""
-                val msg = "Cloud reply time out ho gaya$detail. Studio tab me 'Speed Check' dabayein ya apna fast Groq/OpenRouter endpoint add karein."
+                val detail = buildDiagnosticSuffix()
+                val msg = "Cloud reply time out ho gaya$detail. Retry dabayein, ya Studio tab me 'Auto-Heal' / apna fast Groq-OpenRouter API link add karein."
+                _aiState.value = AiStreamState.Error(msg)
+                launch(Dispatchers.IO) {
+                    localRepo.addMessage(role = "assistant", content = msg, isError = true)
+                }
+            } catch (e: NovaAiRepository.StreamStallException) {
+                Log.e(TAG, "AI stream stalled", e)
+                recordIssue("StreamStall", e.localizedMessage ?: "No first token")
+                lastObservedSlowMs = SystemClock.elapsedRealtime()
+                _networkLabel.value = "Weak Net"
+                val detail = buildDiagnosticSuffix()
+                val msg = "Cloud se fast response nahi aaya$detail. Retry dabayein, ya Studio tab me 'Auto-Heal' chalayein / apna fast Groq-OpenRouter endpoint add karein."
                 _aiState.value = AiStreamState.Error(msg)
                 launch(Dispatchers.IO) {
                     localRepo.addMessage(role = "assistant", content = msg, isError = true)
@@ -476,6 +561,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Reply failed", e)
+                recordIssue("ChatError", e.localizedMessage ?: "Unknown reply failure")
                 val msg = formatUserFacingError(e)
                 _aiState.value = AiStreamState.Error(msg)
                 launch(Dispatchers.IO) {
@@ -545,6 +631,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Coding request timed out", e)
+                recordIssue("CodeTimeout", e.localizedMessage ?: "Code Studio timed out")
                 lastObservedSlowMs = SystemClock.elapsedRealtime()
                 _networkLabel.value = "Weak Net"
                 val partialHint = if (_lastCodeResult.value.isNotBlank()) " Continue button dabakar aage ka code complete karein." else " Retry dabayein."
@@ -553,6 +640,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Coding request failed", e)
+                recordIssue("CodeError", e.localizedMessage ?: "Code Studio failure")
                 _codeState.value = AiStreamState.Error(formatUserFacingError(e))
             }
         }
@@ -909,6 +997,154 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun recordIssue(source: String, detail: String) {
+        SelfHealingManager.recordRuntimeIssue(getApplication(), source, detail)
+        _recentIssues.value = SelfHealingManager.getRecentIssues(getApplication())
+    }
+
+    private fun applySelfOutcome(outcome: SelfConfigOutcome) {
+        outcome.updatedSettings?.let { next ->
+            updateSettings { next }
+        }
+        outcome.newShortcut?.let { (trigger, action) ->
+            addQuickCommand(trigger, action)
+        }
+        outcome.newMiniApp?.let { app ->
+            upsertMiniApp(app)
+            _toastMessage.value = "Mini-App '${app.title}' ready in Control tab"
+        }
+        outcome.toggleBackground?.let { enabled ->
+            setBackgroundServiceEnabled(enabled)
+        }
+        if (outcome.triggerClearChat) {
+            clearChatHistory()
+        }
+        if (outcome.triggerAutoHeal) {
+            runAutoHeal(replyInChat = false)
+        }
+        if (outcome.triggerUpdateCheck) {
+            checkOtaUpgrade(replyInChat = false)
+        }
+    }
+
+    fun upsertMiniApp(app: MiniAppEntity) {
+        viewModelScope.launch {
+            localRepo.upsertMiniApp(app)
+        }
+    }
+
+    fun deleteMiniApp(id: Long) {
+        viewModelScope.launch {
+            localRepo.deleteMiniApp(id)
+            _toastMessage.value = "Mini-App deleted"
+        }
+    }
+
+    fun runAutoHeal(replyInChat: Boolean = false) {
+        if (_isAutoHealing.value) return
+        viewModelScope.launch {
+            _isAutoHealing.value = true
+            _aiState.value = AiStreamState.Loading
+            val report = SelfHealingManager.runAutoHeal(
+                context = getApplication(),
+                aiRepo = aiRepo,
+                prefs = prefs,
+                onSettingsFixed = { repaired ->
+                    prefs.update { repaired }
+                    voiceController.applySettings(repaired)
+                }
+            )
+            _autoHealReport.value = report
+            refreshNetworkLabel()
+            _isAutoHealing.value = false
+            _toastMessage.value = "Auto-Heal done (${report.fixedCount} repaired)"
+            if (replyInChat) {
+                val replyText = "Auto-Heal complete (${report.fixedCount} repairs):\n${report.summary}"
+                launch(Dispatchers.IO) {
+                    localRepo.addMessage(
+                        role = "assistant",
+                        content = replyText,
+                        actionTag = "Self-Heal · ${report.fixedCount} fixes",
+                        actionSuccess = true
+                    )
+                }
+                _aiState.value = AiStreamState.Idle
+                voiceController.speak("Auto-heal complete. Sab cache aur AI settings repair ho gayi hain.", settings.value)
+            } else {
+                _aiState.value = AiStreamState.Idle
+            }
+        }
+    }
+
+    fun diagnoseCrashInCodeStudio() {
+        val crash = _lastCrashInfo.value ?: return
+        _selectedTab.value = AppTab.CODE_STUDIO
+        runCodingStudio(
+            prompt = "Analyze this Android Kotlin runtime crash trace and provide the exact root cause plus fixed Kotlin code:\n\nTime: ${crash.first}\n${crash.second}",
+            language = "Kotlin",
+            mode = CodingMode.DEBUG,
+            deepThinking = false
+        )
+    }
+
+    fun dismissRecordedCrash() {
+        SelfHealingManager.clearLastCrash(getApplication())
+        _lastCrashInfo.value = null
+    }
+
+    fun clearRecentIssues() {
+        SelfHealingManager.clearRecentIssues(getApplication())
+        _recentIssues.value = emptyList()
+    }
+
+    fun checkOtaUpgrade(
+        repoSlug: String = _githubRepoSlug.value,
+        replyInChat: Boolean = false
+    ) {
+        if (_isCheckingOta.value) return
+        val cleanRepo = repoSlug.trim().ifBlank { SelfHealingManager.DEFAULT_GITHUB_REPO }
+        SelfHealingManager.setGitHubRepo(getApplication(), cleanRepo)
+        _githubRepoSlug.value = SelfHealingManager.getGitHubRepo(getApplication())
+
+        viewModelScope.launch {
+            _isCheckingOta.value = true
+            _otaError.value = null
+            val res = SelfHealingManager.checkGitHubUpgrade(_githubRepoSlug.value)
+            res.onSuccess { rel ->
+                _otaRelease.value = rel
+                val msg = "Latest APK release: ${rel.releaseTitle} (${rel.tagName}) on ${rel.publishedAt}. Studio tab me 'Get APK' se install karein."
+                _toastMessage.value = "Found ${rel.tagName}"
+                if (replyInChat) {
+                    launch(Dispatchers.IO) {
+                        localRepo.addMessage(
+                            role = "assistant",
+                            content = msg,
+                            actionTag = "OTA Release · ${rel.tagName}",
+                            actionSuccess = true
+                        )
+                    }
+                    _aiState.value = AiStreamState.Idle
+                    voiceController.speak(msg, settings.value)
+                }
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Upgrade check failed."
+                _otaError.value = msg
+                if (replyInChat) {
+                    launch(Dispatchers.IO) {
+                        localRepo.addMessage(role = "assistant", content = msg, isError = true)
+                    }
+                    _aiState.value = AiStreamState.Idle
+                }
+            }
+            _isCheckingOta.value = false
+        }
+    }
+
+    fun openOtaDownloadUrl(url: String) {
+        val result = deviceExecutor.openUrl(url, "Opening GitHub APK release")
+        _toastMessage.value = result.summary
+    }
+
     fun setBackgroundServiceEnabled(enabled: Boolean) {
         val context = getApplication<Application>()
         updateSettings { it.copy(backgroundServiceEnabled = enabled) }
@@ -935,14 +1171,31 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         _lastActionBanner.value = null
     }
 
+    private fun buildDiagnosticSuffix(): String {
+        val acErr = com.example.lastAppCheckError?.takeIf { it.isNotBlank() }
+        val failDetail = aiRepo.lastFailureDetail?.takeIf { it.isNotBlank() }
+        return when {
+            acErr != null -> " (App Check: $acErr)"
+            failDetail != null -> " ($failDetail)"
+            else -> ""
+        }
+    }
+
     private fun formatUserFacingError(e: Exception): String {
         val raw = e.localizedMessage.orEmpty()
         return when {
+            e is NovaAiRepository.StreamStallException ||
+                raw.contains("no first token", ignoreCase = true) ||
+                raw.contains("stream stalled", ignoreCase = true) -> {
+                lastObservedSlowMs = SystemClock.elapsedRealtime()
+                _networkLabel.value = "Weak Net"
+                "Network slow hone se response time par nahi aaya${buildDiagnosticSuffix()}. Retry dabayein ya Studio tab me 'Speed Check' test karein."
+            }
             raw.contains("Default FirebaseApp is not initialized", ignoreCase = true) ||
                 raw.contains("initializeApp", ignoreCase = true) ->
                 "Is APK build me Firebase config (google-services.json) missing hai. GitHub Secrets me GOOGLE_SERVICES_JSON aur FIREBASE_APPLET_CONFIG_XML add karke Build Nova APK dobara run karein. Tab tak phone controls, math, Quick Tools, aur 168 live APIs turant kaam kar rahe hain."
             raw.contains("App Check", ignoreCase = true) || raw.contains("403") ->
-                "Firebase App Check token is invalid. Publish/install the release build (with FIREBASE_APPLET_CONFIG_XML secret) so attestation succeeds."
+                "Firebase App Check token reject hua${buildDiagnosticSuffix()}. Release APK ko valid FIREBASE_APPLET_CONFIG_XML secret ke sath build karein ya Studio tab me apna Custom API add karein."
             raw.contains("429") || raw.contains("quota", ignoreCase = true) || raw.contains("resource exhausted", ignoreCase = true) ->
                 "Teeno free cloud models par abhi minute limit poori ho gayi hai. 30–60 second rukkar Retry dabayein — koi paisa nahi lagega."
             raw.contains("413") || raw.contains("too large", ignoreCase = true) || raw.contains("token limit", ignoreCase = true) ->

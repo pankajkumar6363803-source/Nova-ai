@@ -41,6 +41,15 @@ data class QuickCommandEntity(
     val timestamp: Long = System.currentTimeMillis()
 )
 
+@Entity(tableName = "mini_apps")
+data class MiniAppEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val title: String,
+    val kind: String, // "counter", "checklist", "live_widget", "note"
+    val stateJson: String, // Declarative JSON state (count, target, unit, items, command, text)
+    val timestamp: Long = System.currentTimeMillis()
+)
+
 @Dao
 interface ChatDao {
     @Query("SELECT * FROM chat_messages ORDER BY timestamp ASC")
@@ -80,23 +89,53 @@ interface QuickCommandDao {
     suspend fun deleteCommand(id: Long)
 }
 
+@Dao
+interface MiniAppDao {
+    @Query("SELECT * FROM mini_apps ORDER BY timestamp DESC")
+    fun observeMiniApps(): Flow<List<MiniAppEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertMiniApp(app: MiniAppEntity): Long
+
+    @Query("DELETE FROM mini_apps WHERE id = :id")
+    suspend fun deleteMiniApp(id: Long)
+}
+
 @Database(
     entities = [
         ChatMessageEntity::class,
         CodeSnippetEntity::class,
-        QuickCommandEntity::class
+        QuickCommandEntity::class,
+        MiniAppEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class NovaDatabase : RoomDatabase() {
     abstract fun chatDao(): ChatDao
     abstract fun codeSnippetDao(): CodeSnippetDao
     abstract fun quickCommandDao(): QuickCommandDao
+    abstract fun miniAppDao(): MiniAppDao
 
     companion object {
         @Volatile
         private var INSTANCE: NovaDatabase? = null
+
+        private val MIGRATION_1_2 = object : androidx.room.migration.Migration(1, 2) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `mini_apps` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `kind` TEXT NOT NULL,
+                        `stateJson` TEXT NOT NULL,
+                        `timestamp` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
 
         fun getInstance(context: Context): NovaDatabase =
             INSTANCE ?: synchronized(this) {
@@ -104,7 +143,11 @@ abstract class NovaDatabase : RoomDatabase() {
                     context.applicationContext,
                     NovaDatabase::class.java,
                     "nova_assistant.db"
-                ).fallbackToDestructiveMigration().build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .fallbackToDestructiveMigration()
+                    .build()
+                    .also { INSTANCE = it }
             }
     }
 }
@@ -113,10 +156,12 @@ class NovaLocalRepository(private val database: NovaDatabase) {
     private val chatDao = database.chatDao()
     private val snippetDao = database.codeSnippetDao()
     private val commandDao = database.quickCommandDao()
+    private val miniAppDao = database.miniAppDao()
 
     val messages: Flow<List<ChatMessageEntity>> = chatDao.observeMessages()
     val snippets: Flow<List<CodeSnippetEntity>> = snippetDao.observeSnippets()
     val quickCommands: Flow<List<QuickCommandEntity>> = commandDao.observeCommands()
+    val miniApps: Flow<List<MiniAppEntity>> = miniAppDao.observeMiniApps()
 
     suspend fun addMessage(
         role: String,
@@ -159,4 +204,8 @@ class NovaLocalRepository(private val database: NovaDatabase) {
         )
 
     suspend fun deleteQuickCommand(id: Long) = commandDao.deleteCommand(id)
+
+    suspend fun upsertMiniApp(app: MiniAppEntity): Long = miniAppDao.upsertMiniApp(app)
+
+    suspend fun deleteMiniApp(id: Long) = miniAppDao.deleteMiniApp(id)
 }

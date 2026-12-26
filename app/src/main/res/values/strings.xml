@@ -42,4 +42,7 @@
     <string name="cd_test_endpoint">Test custom API endpoint connection</string>
     <string name="cd_attach_file">Attach any file up to 200 MB</string>
     <string name="cd_remove_attachment">Remove attached file</string>
+    <string name="cd_auto_heal">Auto-heal errors and refresh AI engines</string>
+    <string name="cd_check_upgrade">Check GitHub Releases for latest Nova APK upgrade</string>
+    <string name="cd_delete_mini_app">Delete mini-app</string>
 </resources>

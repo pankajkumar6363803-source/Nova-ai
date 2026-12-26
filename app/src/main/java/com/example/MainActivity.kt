@@ -9,6 +9,7 @@ import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.example.data.autonomy.SelfHealingManager
 import com.example.service.NovaAssistantService
 import com.example.ui.MainScreen
 import com.example.ui.NovaViewModel
@@ -21,9 +22,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // STEP 1: Configure Firebase App Check with launch intent before UI or ViewModel operations
+        SelfHealingManager.installCrashHandler(applicationContext)
+
+        // Configure Firebase App Check factory before UI/ViewModel access, then defer network token
+        // warm-up until after the first frame draws so SurfaceSyncGroup finishes fast.
         configureAppCheck(this, intent)
-        prefetchAppCheckToken(this)
 
         enableEdgeToEdge()
 
@@ -37,6 +40,10 @@ class MainActivity : ComponentActivity() {
                 autoStartVoice = autoStartVoice,
                 onAutoStartVoiceConsumed = { autoStartVoice = false }
             )
+        }
+
+        window.decorView.post {
+            prefetchAppCheckToken(applicationContext)
         }
     }
 

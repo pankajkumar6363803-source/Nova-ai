@@ -123,6 +123,15 @@ fun MainScreen(
     val isRunningDiagnostics by viewModel.isRunningDiagnostics.collectAsStateWithLifecycle()
     val networkLabel by viewModel.networkLabel.collectAsStateWithLifecycle()
     val pendingAttachment by viewModel.pendingAttachment.collectAsStateWithLifecycle()
+    val miniApps by viewModel.miniApps.collectAsStateWithLifecycle()
+    val lastCrashInfo by viewModel.lastCrashInfo.collectAsStateWithLifecycle()
+    val recentIssues by viewModel.recentIssues.collectAsStateWithLifecycle()
+    val autoHealReport by viewModel.autoHealReport.collectAsStateWithLifecycle()
+    val isAutoHealing by viewModel.isAutoHealing.collectAsStateWithLifecycle()
+    val githubRepoSlug by viewModel.githubRepoSlug.collectAsStateWithLifecycle()
+    val otaRelease by viewModel.otaRelease.collectAsStateWithLifecycle()
+    val otaError by viewModel.otaError.collectAsStateWithLifecycle()
+    val isCheckingOta by viewModel.isCheckingOta.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
 
     // Zero-permission SAF file picker for attaching any file up to 200 MB
@@ -327,6 +336,9 @@ fun MainScreen(
                             onAddShortcut = viewModel::addQuickCommand,
                             onDeleteShortcut = viewModel::deleteQuickCommand,
                             onCopyText = viewModel::copyText,
+                            miniApps = miniApps,
+                            onUpsertMiniApp = viewModel::upsertMiniApp,
+                            onDeleteMiniApp = viewModel::deleteMiniApp,
                             modifier = mod
                         )
 
@@ -360,6 +372,20 @@ fun MainScreen(
                             diagnosticsStatus = diagnosticsStatus,
                             isRunningDiagnostics = isRunningDiagnostics,
                             onRunDiagnostics = viewModel::runSpeedDiagnostics,
+                            lastCrash = lastCrashInfo,
+                            recentIssues = recentIssues,
+                            autoHealReport = autoHealReport,
+                            isAutoHealing = isAutoHealing,
+                            githubRepoSlug = githubRepoSlug,
+                            otaRelease = otaRelease,
+                            otaError = otaError,
+                            isCheckingOta = isCheckingOta,
+                            onRunAutoHeal = { viewModel.runAutoHeal(replyInChat = false) },
+                            onDiagnoseCrashInStudio = viewModel::diagnoseCrashInCodeStudio,
+                            onDismissCrash = viewModel::dismissRecordedCrash,
+                            onClearIssues = viewModel::clearRecentIssues,
+                            onCheckOtaUpgrade = { slug -> viewModel.checkOtaUpgrade(slug, replyInChat = false) },
+                            onOpenOtaUrl = viewModel::openOtaDownloadUrl,
                             modifier = mod
                         )
                     }

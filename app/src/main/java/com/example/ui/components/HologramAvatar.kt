@@ -169,6 +169,14 @@ fun HologramAvatar(
         }
     }
 
+    val pointIsPrimary = remember(fibonacciPoints) {
+        BooleanArray(fibonacciPoints.size) { i ->
+            acos(fibonacciPoints[i].y.coerceIn(-1f, 1f)) % 1.0 < 0.5
+        }
+    }
+
+    val scratchPath = remember { Path() }
+
     val octaVertices = remember {
         listOf(
             Vec3(0f, -1f, 0f),
@@ -272,6 +280,7 @@ fun HologramAvatar(
 
             // 4. Tilted 3D gyroscopic orbital rings
             drawOrbitalRing(
+                path = scratchPath,
                 center = center,
                 radius = maxR * 0.78f * reactiveScale,
                 yaw = speedAngle * 0.7f,
@@ -281,6 +290,7 @@ fun HologramAvatar(
                 stroke = 2.6f
             )
             drawOrbitalRing(
+                path = scratchPath,
                 center = center,
                 radius = maxR * 0.72f * reactiveScale,
                 yaw = -speedAngle * 0.9f,
@@ -291,6 +301,7 @@ fun HologramAvatar(
             )
             if (state != AvatarState.IDLE) {
                 drawOrbitalRing(
+                    path = scratchPath,
                     center = center,
                     radius = maxR * 0.86f,
                     yaw = speedAngle * 1.25f,
@@ -305,7 +316,9 @@ fun HologramAvatar(
             when (style) {
                 HologramStyle.ORBITAL_CORE -> {
                     drawSpherePoints(
+                        path = scratchPath,
                         points = fibonacciPoints,
+                        pointIsPrimary = pointIsPrimary,
                         center = center,
                         radius = coreR,
                         yaw = speedAngle,
@@ -448,6 +461,7 @@ fun HologramAvatar(
 }
 
 private fun DrawScope.drawOrbitalRing(
+    path: Path,
     center: Offset,
     radius: Float,
     yaw: Float,
@@ -456,8 +470,8 @@ private fun DrawScope.drawOrbitalRing(
     color: Color,
     stroke: Float
 ) {
-    val segments = 64
-    val path = Path()
+    val segments = 56
+    path.reset()
     for (i in 0..segments) {
         val a = (i.toFloat() / segments) * (2f * PI.toFloat())
         val v = rotateVec(Vec3(cos(a), 0f, sin(a)), yaw, pitch, roll)
@@ -468,7 +482,9 @@ private fun DrawScope.drawOrbitalRing(
 }
 
 private fun DrawScope.drawSpherePoints(
+    path: Path,
     points: List<Vec3>,
+    pointIsPrimary: BooleanArray,
     center: Offset,
     radius: Float,
     yaw: Float,
@@ -480,9 +496,9 @@ private fun DrawScope.drawSpherePoints(
     // Subtle wireframe latitude rings
     for (lat in listOf(-0.5f, 0f, 0.5f)) {
         val ringR = sqrt((1f - lat * lat).coerceAtLeast(0f))
-        val path = Path()
-        for (i in 0..36) {
-            val a = (i / 36f) * (2f * PI.toFloat())
+        path.reset()
+        for (i in 0..32) {
+            val a = (i / 32f) * (2f * PI.toFloat())
             val v = rotateVec(Vec3(cos(a) * ringR, lat, sin(a) * ringR), yaw, pitch)
             val (pt, _) = project(v, center, radius)
             if (i == 0) path.moveTo(pt.x, pt.y) else path.lineTo(pt.x, pt.y)
@@ -498,7 +514,7 @@ private fun DrawScope.drawSpherePoints(
     points.forEachIndexed { idx, p ->
         val rot = rotateVec(p, yaw, pitch)
         val (pt, depth) = project(rot, center, radius)
-        val dotColor = if (acos(p.y.coerceIn(-1f, 1f)) % 1.0 < 0.5) primary else secondary
+        val dotColor = if (pointIsPrimary[idx]) primary else secondary
         val r = (1.6f + depth * 3.8f) * (1f + amp * 0.35f)
         drawCircle(
             color = dotColor.copy(alpha = (0.14f + depth * 0.80f).coerceIn(0f, 1f)),

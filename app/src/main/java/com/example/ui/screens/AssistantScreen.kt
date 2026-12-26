@@ -267,9 +267,9 @@ fun AssistantScreen(
                         }
                         val elapsedLabel = String.format(java.util.Locale.US, "%.1fs", elapsedTenths / 10.0)
                         val stageText = when {
-                            elapsedTenths < 25 -> "Fast reply la raha hoon…"
-                            elapsedTenths < 80 -> "Cloud se connect ho raha hai…"
-                            else -> "Doosre fast model par switch…"
+                            elapsedTenths < 30 -> "Fast reply la raha hoon…"
+                            elapsedTenths < 120 -> "Cloud se connect ho raha hai…"
+                            else -> "Backup model / fast mode try kar raha hai…"
                         }
                         GlassCard(
                             highlighted = true,

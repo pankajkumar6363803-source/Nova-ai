@@ -92,10 +92,12 @@ import com.example.R
 import com.example.data.api.ServiceCatalog
 import com.example.data.api.ServiceCategory
 import com.example.data.api.ServiceEntry
+import com.example.data.local.MiniAppEntity
 import com.example.data.local.QuickCommandEntity
 import com.example.data.model.DeviceTelemetry
 import com.example.ui.components.GlassCard
 import com.example.ui.components.GlassPill
+import com.example.ui.components.MiniAppsSection
 import com.example.ui.components.QuickToolsPanel
 import com.example.ui.components.SectionHeader
 import com.example.ui.theme.LocalNeonAccent
@@ -130,6 +132,9 @@ fun ControlDeckScreen(
     onAddShortcut: (String, String) -> Unit,
     onDeleteShortcut: (Long) -> Unit,
     onCopyText: (String, String) -> Unit,
+    miniApps: List<MiniAppEntity> = emptyList(),
+    onUpsertMiniApp: (MiniAppEntity) -> Unit = {},
+    onDeleteMiniApp: (Long) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val accent = LocalNeonAccent.current
@@ -606,6 +611,17 @@ fun ControlDeckScreen(
                     }
                 }
             }
+        }
+
+        // Autonomous Self-Built Mini-Apps (Trackers, Checklists, Live Widgets, Notes)
+        item {
+            MiniAppsSection(
+                miniApps = miniApps,
+                onUpsertMiniApp = onUpsertMiniApp,
+                onDeleteMiniApp = onDeleteMiniApp,
+                onRunCommand = onRunShortcut,
+                onCopyText = onCopyText
+            )
         }
 
         // Custom Voice Shortcuts
