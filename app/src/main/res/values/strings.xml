@@ -1,0 +1,29 @@
+<resources>
+    <string name="app_name">Nova</string>
+    <string name="notification_channel_name">Assistant Background Service</string>
+    <string name="notification_channel_desc">Keeps your assistant ready for instant voice commands</string>
+    <string name="notification_title_fmt">%1$s is active</string>
+    <string name="notification_text_listening">Listening for wake name or quick command</string>
+    <string name="notification_text_ready">Tap to open voice assistant</string>
+    <string name="notification_action_ask">Speak</string>
+    <string name="notification_action_stop">Stop</string>
+    <string name="nav_assistant">Core</string>
+    <string name="nav_studio">Code</string>
+    <string name="nav_actions">Control</string>
+    <string name="nav_customize">Studio</string>
+    <string name="cd_hologram_avatar">Interactive 3D hologram assistant avatar. Tap to speak.</string>
+    <string name="cd_mic_button">Start voice command</string>
+    <string name="cd_stop_voice">Stop listening or speaking</string>
+    <string name="cd_send_command">Send command</string>
+    <string name="cd_copy_code">Copy code</string>
+    <string name="cd_share_code">Share code</string>
+    <string name="cd_save_code">Save code snippet</string>
+    <string name="cd_delete_item">Delete item</string>
+    <string name="cd_clear_chat">Clear conversation</string>
+    <string name="cd_toggle_service">Toggle background assistant service</string>
+    <string name="cd_test_voice">Test assistant voice</string>
+    <string name="cd_add_shortcut">Add custom voice shortcut</string>
+    <string name="hint_command">Ask anything or give a phone command…</string>
+    <string name="hint_code_prompt">Describe the code you want to build, debug, or convert…</string>
+    <string name="perm_mic_rationale">Microphone permission is needed for live voice control.</string>
+</resources>

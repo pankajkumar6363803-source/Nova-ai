@@ -1,0 +1,6 @@
+{
+  "name": "Nova",
+  "description": "Voice-controlled holographic personal assistant and coding studio with live free data services, glassmorphism UI, and real device actions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
