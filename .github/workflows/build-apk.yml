@@ -21,11 +21,37 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Configure preinstalled Android SDK
+        shell: bash
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "Using Android SDK at: $SDK_DIR"
+          if [ ! -d "$SDK_DIR" ]; then
+            echo "Android SDK directory not found at $SDK_DIR" >&2
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
 
-      - name: Accept Android SDK licenses
-        run: yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          SDKMANAGER="$(find "$SDK_DIR/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n1 || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager || true)"
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found, falling back to Gradle SDK auto-download"
+          else
+            echo "Using sdkmanager: $SDKMANAGER"
+            mkdir -p "$SDK_DIR/licenses"
+            yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
+            # Ensure platform-tools and compileSdk 37 (if published in repo) are available
+            "$SDKMANAGER" --sdk_root="$SDK_DIR" "platform-tools" || true
+            PLATFORM_PKG="$("$SDKMANAGER" --sdk_root="$SDK_DIR" --list 2>/dev/null | awk '/platforms;android-37/{print $1; exit}' || true)"
+            if [ -n "$PLATFORM_PKG" ]; then
+              echo "Installing $PLATFORM_PKG"
+              "$SDKMANAGER" --sdk_root="$SDK_DIR" "$PLATFORM_PKG" || true
+            fi
+          fi
+          echo "$SDK_DIR/platform-tools" >> "$GITHUB_PATH"
 
       - name: Ensure gradlew is executable
         run: chmod +x gradlew
