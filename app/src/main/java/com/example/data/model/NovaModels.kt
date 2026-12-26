@@ -169,7 +169,12 @@ data class AssistantSettings(
     val autoSpeak: Boolean = true,
     val backgroundServiceEnabled: Boolean = false,
     val wakeWordEnabled: Boolean = false,
-    val hapticFeedback: Boolean = true
+    val hapticFeedback: Boolean = true,
+    val customAiEnabled: Boolean = false,
+    val customAiEndpoint: String = "",
+    val customAiApiKey: String = "",
+    val customAiModel: String = "",
+    val customAiFallbackToCloud: Boolean = true
 )
 
 data class VoiceOption(

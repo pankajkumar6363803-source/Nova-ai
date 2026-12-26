@@ -42,7 +42,12 @@ class AssistantPreferences(context: Context) {
         autoSpeak = prefs.getBoolean(KEY_AUTO_SPEAK, true),
         backgroundServiceEnabled = prefs.getBoolean(KEY_BG_SERVICE, false),
         wakeWordEnabled = prefs.getBoolean(KEY_WAKE_WORD, false),
-        hapticFeedback = prefs.getBoolean(KEY_HAPTICS, true)
+        hapticFeedback = prefs.getBoolean(KEY_HAPTICS, true),
+        customAiEnabled = prefs.getBoolean(KEY_CUSTOM_AI_ENABLED, false),
+        customAiEndpoint = prefs.getString(KEY_CUSTOM_AI_ENDPOINT, "").orEmpty(),
+        customAiApiKey = prefs.getString(KEY_CUSTOM_AI_API_KEY, "").orEmpty(),
+        customAiModel = prefs.getString(KEY_CUSTOM_AI_MODEL, "").orEmpty(),
+        customAiFallbackToCloud = prefs.getBoolean(KEY_CUSTOM_AI_FALLBACK, true)
     )
 
     fun update(transform: (AssistantSettings) -> AssistantSettings) {
@@ -70,6 +75,11 @@ class AssistantPreferences(context: Context) {
             .putBoolean(KEY_BG_SERVICE, next.backgroundServiceEnabled)
             .putBoolean(KEY_WAKE_WORD, next.wakeWordEnabled)
             .putBoolean(KEY_HAPTICS, next.hapticFeedback)
+            .putBoolean(KEY_CUSTOM_AI_ENABLED, next.customAiEnabled)
+            .putString(KEY_CUSTOM_AI_ENDPOINT, next.customAiEndpoint.trim())
+            .putString(KEY_CUSTOM_AI_API_KEY, next.customAiApiKey.trim())
+            .putString(KEY_CUSTOM_AI_MODEL, next.customAiModel.trim())
+            .putBoolean(KEY_CUSTOM_AI_FALLBACK, next.customAiFallbackToCloud)
             .apply()
     }
 
@@ -96,5 +106,10 @@ class AssistantPreferences(context: Context) {
         private const val KEY_BG_SERVICE = "bg_service_enabled"
         private const val KEY_WAKE_WORD = "wake_word_enabled"
         private const val KEY_HAPTICS = "haptic_feedback"
+        private const val KEY_CUSTOM_AI_ENABLED = "custom_ai_enabled"
+        private const val KEY_CUSTOM_AI_ENDPOINT = "custom_ai_endpoint"
+        private const val KEY_CUSTOM_AI_API_KEY = "custom_ai_api_key"
+        private const val KEY_CUSTOM_AI_MODEL = "custom_ai_model"
+        private const val KEY_CUSTOM_AI_FALLBACK = "custom_ai_fallback"
     }
 }

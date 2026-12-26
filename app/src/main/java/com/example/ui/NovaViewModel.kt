@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
@@ -9,6 +10,9 @@ import com.example.data.ai.NovaAiRepository
 import com.example.data.api.LiveApiHub
 import com.example.data.device.DeviceActionExecutor
 import com.example.data.device.NetworkStatusHelper
+import com.example.data.files.FileAttachmentProcessor
+import com.example.data.files.PendingAttachment
+import com.example.data.files.PreparedAttachment
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.CodeSnippetEntity
 import com.example.data.local.NovaDatabase
@@ -94,9 +98,25 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val _networkLabel = MutableStateFlow<String?>(null)
     val networkLabel: StateFlow<String?> = _networkLabel.asStateFlow()
 
+    private val _customAiTestStatus = MutableStateFlow<String?>(null)
+    val customAiTestStatus: StateFlow<String?> = _customAiTestStatus.asStateFlow()
+
+    private val _isTestingCustomAi = MutableStateFlow(false)
+    val isTestingCustomAi: StateFlow<Boolean> = _isTestingCustomAi.asStateFlow()
+
+    private val _diagnosticsStatus = MutableStateFlow<String?>(null)
+    val diagnosticsStatus: StateFlow<String?> = _diagnosticsStatus.asStateFlow()
+
+    private val _isRunningDiagnostics = MutableStateFlow(false)
+    val isRunningDiagnostics: StateFlow<Boolean> = _isRunningDiagnostics.asStateFlow()
+
+    private val _pendingAttachment = MutableStateFlow<PendingAttachment?>(null)
+    val pendingAttachment: StateFlow<PendingAttachment?> = _pendingAttachment.asStateFlow()
+
     private var activeAiJob: Job? = null
     private var activeCodeJob: Job? = null
     private var lastCommandSent: String? = null
+    private var lastAttachmentSent: PendingAttachment? = null
     private var lastObservedSlowMs: Long = 0L
     private var lastCodePrompt: String = ""
     private var lastCodeLanguage: String = "Kotlin"
@@ -123,6 +143,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     init {
         refreshTelemetry()
         refreshNetworkLabel()
+        viewModelScope.launch(Dispatchers.IO) {
+            aiRepo.warmModelInstances(settings.value)
+        }
     }
 
     fun selectTab(tab: AppTab) {
@@ -156,7 +179,24 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun retryLastCommand() {
-        lastCommandSent?.let { sendAssistantCommand(it) }
+        val cmd = lastCommandSent ?: return
+        sendAssistantCommand(rawInput = cmd, overrideAttachment = lastAttachmentSent)
+    }
+
+    fun onAttachmentPicked(uri: Uri) {
+        viewModelScope.launch {
+            val result = FileAttachmentProcessor.inspectUri(getApplication(), uri)
+            result.onSuccess { meta ->
+                _pendingAttachment.value = meta
+                _toastMessage.value = "Attached: ${meta.displayName} (${meta.sizeLabel})"
+            }.onFailure { err ->
+                _toastMessage.value = err.localizedMessage ?: "File select nahi ho saki."
+            }
+        }
+    }
+
+    fun clearPendingAttachment() {
+        _pendingAttachment.value = null
     }
 
     fun startVoiceCommand() {
@@ -190,10 +230,32 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         voiceController.stopSpeaking()
     }
 
-    fun sendAssistantCommand(rawInput: String) {
+    fun cancelActiveReply() {
+        activeAiJob?.cancel()
+        activeAiJob = null
+        voiceController.stopSpeaking()
+        _aiState.value = AiStreamState.Idle
+    }
+
+    fun sendAssistantCommand(
+        rawInput: String,
+        overrideAttachment: PendingAttachment? = null
+    ) {
         val text = rawInput.trim()
-        if (text.isBlank()) return
-        lastCommandSent = text
+        val attachment = overrideAttachment ?: _pendingAttachment.value
+        if (text.isBlank() && attachment == null) return
+        if (overrideAttachment == null && attachment != null) {
+            _pendingAttachment.value = null
+        }
+
+        val displayPrompt = text.ifBlank { "Is attached file ko clearly analyze aur summarize karo." }
+        val userBubbleText = if (attachment != null) {
+            "📎 ${attachment.displayName} (${attachment.sizeLabel})\n$displayPrompt"
+        } else {
+            text
+        }
+        lastCommandSent = displayPrompt
+        lastAttachmentSent = attachment
         refreshNetworkLabel()
 
         voiceController.stopListening()
@@ -202,46 +264,51 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
         val currentSettings = settings.value
         val wakePrefix = currentSettings.assistantName.lowercase()
-        val stripped = if (text.lowercase().startsWith("$wakePrefix ")) {
-            text.substring(wakePrefix.length).trim()
-        } else if (text.lowercase().startsWith("hey $wakePrefix ")) {
-            text.substring(wakePrefix.length + 4).trim()
+        val stripped = if (attachment == null && displayPrompt.lowercase().startsWith("$wakePrefix ")) {
+            displayPrompt.substring(wakePrefix.length).trim()
+        } else if (attachment == null && displayPrompt.lowercase().startsWith("hey $wakePrefix ")) {
+            displayPrompt.substring(wakePrefix.length + 4).trim()
         } else {
-            text
+            displayPrompt
         }
-        val effectiveCommand = stripped.ifBlank { text }
+        val effectiveCommand = stripped.ifBlank { displayPrompt }
 
         activeAiJob?.cancel()
         activeAiJob = viewModelScope.launch {
             val startedAtMs = SystemClock.elapsedRealtime()
             // Persist user message asynchronously so disk I/O never delays command execution.
             launch(Dispatchers.IO) {
-                localRepo.addMessage(role = "user", content = text)
+                localRepo.addMessage(role = "user", content = userBubbleText)
             }
 
-            // 1. Check custom user quick shortcuts first
-            val customMatch = quickCommands.value.firstOrNull { cmd ->
-                effectiveCommand.contains(cmd.triggerPhrase, ignoreCase = true)
-            }
-            val finalInput = customMatch?.actionInstruction ?: effectiveCommand
-
-            // 2. Instant offline device control & exact math check (zero-latency)
-            val instantAction = deviceExecutor.tryExecuteInstantCommand(finalInput)
-            if (instantAction != null) {
-                refreshTelemetry()
-                val speedLabel = formatLatency(SystemClock.elapsedRealtime() - startedAtMs)
-                _lastActionBanner.value = instantAction
-                launch(Dispatchers.IO) {
-                    localRepo.addMessage(
-                        role = "assistant",
-                        content = instantAction.spokenReply,
-                        actionTag = "${instantAction.summary} · $speedLabel",
-                        actionSuccess = instantAction.success
-                    )
+            val finalInput: String
+            if (attachment == null) {
+                // 1. Check custom user quick shortcuts first
+                val customMatch = quickCommands.value.firstOrNull { cmd ->
+                    effectiveCommand.contains(cmd.triggerPhrase, ignoreCase = true)
                 }
-                _aiState.value = AiStreamState.Idle
-                voiceController.speak(instantAction.spokenReply, currentSettings)
-                return@launch
+                finalInput = customMatch?.actionInstruction ?: effectiveCommand
+
+                // 2. Instant offline device control & exact math check (zero-latency)
+                val instantAction = deviceExecutor.tryExecuteInstantCommand(finalInput)
+                if (instantAction != null) {
+                    refreshTelemetry()
+                    val speedLabel = formatLatency(SystemClock.elapsedRealtime() - startedAtMs)
+                    _lastActionBanner.value = instantAction
+                    launch(Dispatchers.IO) {
+                        localRepo.addMessage(
+                            role = "assistant",
+                            content = instantAction.spokenReply,
+                            actionTag = "${instantAction.summary} · $speedLabel",
+                            actionSuccess = instantAction.success
+                        )
+                    }
+                    _aiState.value = AiStreamState.Idle
+                    voiceController.speak(instantAction.spokenReply, currentSettings)
+                    return@launch
+                }
+            } else {
+                finalInput = effectiveCommand
             }
 
             // 2.4. Check real-time connectivity before any network call so offline mode replies in 0ms.
@@ -253,7 +320,14 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 else -> null
             }
             if (!net.isOnline) {
-                val offlineMsg = "Abhi internet band hai. Bina internet ke torch, battery, storage/RAM, network check, math, unit convert, alarm/timer, apps aur Quick Tools turant kaam karenge."
+                val offlineMsg = if (attachment != null) {
+                    val preparedLocal = FileAttachmentProcessor.prepareForCloud(getApplication(), attachment)
+                    val summary = preparedLocal.extractedTextContext.take(1200)
+                    preparedLocal.inlineBitmap?.recycle()
+                    "Internet band hai, lekin file locally safely read ho gayi:\n\n$summary\n\nAI analysis ke liye internet on karke Retry dabayein."
+                } else {
+                    "Abhi internet band hai. Bina internet ke torch, battery, storage/RAM, network check, math, unit convert, alarm/timer, apps aur Quick Tools turant kaam karenge."
+                }
                 _aiState.value = AiStreamState.Error(offlineMsg)
                 launch(Dispatchers.IO) {
                     localRepo.addMessage(role = "assistant", content = offlineMsg, isError = true)
@@ -263,25 +337,32 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
             // 2.5. Live free no-key public API hub (cached, stale fallback & fast timeouts)
             _aiState.value = AiStreamState.Loading
-            val liveApiAction = liveApiHub.tryHandleCommand(finalInput)
-            if (liveApiAction != null) {
-                val speedLabel = formatLatency(SystemClock.elapsedRealtime() - startedAtMs)
-                _lastActionBanner.value = liveApiAction
-                launch(Dispatchers.IO) {
-                    localRepo.addMessage(
-                        role = "assistant",
-                        content = liveApiAction.spokenReply,
-                        actionTag = "${liveApiAction.summary} · $speedLabel",
-                        actionSuccess = true
-                    )
+            if (attachment == null) {
+                val liveApiAction = liveApiHub.tryHandleCommand(finalInput)
+                if (liveApiAction != null) {
+                    val speedLabel = formatLatency(SystemClock.elapsedRealtime() - startedAtMs)
+                    _lastActionBanner.value = liveApiAction
+                    launch(Dispatchers.IO) {
+                        localRepo.addMessage(
+                            role = "assistant",
+                            content = liveApiAction.spokenReply,
+                            actionTag = "${liveApiAction.summary} · $speedLabel",
+                            actionSuccess = true
+                        )
+                    }
+                    _aiState.value = AiStreamState.Idle
+                    voiceController.speak(liveApiAction.spokenReply, currentSettings)
+                    return@launch
                 }
-                _aiState.value = AiStreamState.Idle
-                voiceController.speak(liveApiAction.spokenReply, currentSettings)
-                return@launch
             }
 
             // 3. Stream live reply from fastest matching backend model with real-time sentence TTS
+            var preparedAttachment: PreparedAttachment? = null
             try {
+                if (attachment != null) {
+                    preparedAttachment = FileAttachmentProcessor.prepareForCloud(getApplication(), attachment)
+                }
+
                 val historyPairs = messages.value
                     .filter { !it.isError }
                     .takeLast(14)
@@ -297,7 +378,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     prompt = finalInput,
                     history = historyPairs,
                     settings = currentSettings,
-                    lowBandwidth = useLowBandwidth
+                    lowBandwidth = useLowBandwidth,
+                    attachment = preparedAttachment
                 ).collect { accumulated ->
                     latestRaw = accumulated
                     val preview = aiRepo.parseActionTag(accumulated).cleanText
@@ -382,7 +464,10 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 Log.e(TAG, "AI reply timed out", e)
                 lastObservedSlowMs = SystemClock.elapsedRealtime()
                 _networkLabel.value = "Weak Net"
-                val msg = "Internet bahut slow hai, reply time out ho gaya. Compact mode on kar diya hai — Retry dabayein ya offline commands use karein."
+                val detail = aiRepo.lastFailureDetail?.let { " ($it)" }
+                    ?: com.example.lastAppCheckError?.let { " (App Check: $it)" }
+                    ?: ""
+                val msg = "Cloud reply time out ho gaya$detail. Studio tab me 'Speed Check' dabayein ya apna fast Groq/OpenRouter endpoint add karein."
                 _aiState.value = AiStreamState.Error(msg)
                 launch(Dispatchers.IO) {
                     localRepo.addMessage(role = "assistant", content = msg, isError = true)
@@ -395,6 +480,10 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 _aiState.value = AiStreamState.Error(msg)
                 launch(Dispatchers.IO) {
                     localRepo.addMessage(role = "assistant", content = msg, isError = true)
+                }
+            } finally {
+                preparedAttachment?.inlineBitmap?.let { bmp ->
+                    if (!bmp.isRecycled) bmp.recycle()
                 }
             }
         }
@@ -717,6 +806,109 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         _toastMessage.value = "Reset to device voice"
     }
 
+    fun applyCustomAiEndpoint(
+        endpoint: String,
+        apiKey: String,
+        model: String,
+        enabled: Boolean,
+        fallbackToCloud: Boolean
+    ) {
+        val rawUrl = endpoint.trim()
+        if (enabled && rawUrl.isBlank()) {
+            _customAiTestStatus.value = "Endpoint URL enter karein."
+            _toastMessage.value = "Please enter an API endpoint URL"
+            return
+        }
+        val normalized = if (rawUrl.isBlank()) {
+            ""
+        } else {
+            try {
+                aiRepo.customClient.normalizeEndpointUrl(rawUrl)
+            } catch (e: Exception) {
+                val msg = e.localizedMessage ?: "Invalid endpoint URL."
+                _customAiTestStatus.value = msg
+                _toastMessage.value = msg
+                return
+            }
+        }
+        updateSettings {
+            it.copy(
+                customAiEnabled = enabled && normalized.isNotBlank(),
+                customAiEndpoint = normalized,
+                customAiApiKey = apiKey.trim(),
+                customAiModel = model.trim(),
+                customAiFallbackToCloud = fallbackToCloud
+            )
+        }
+        val insecureHint = if (normalized.isNotBlank() && aiRepo.customClient.isInsecureRemoteHttp(normalized)) {
+            " (Warning: https:// safer hai)"
+        } else ""
+        val status = if (enabled && normalized.isNotBlank()) {
+            "Saved & active$insecureHint"
+        } else {
+            "Saved (built-in engine active)"
+        }
+        _customAiTestStatus.value = status
+        _toastMessage.value = status
+    }
+
+    fun testCustomAiEndpoint(endpoint: String, apiKey: String, model: String) {
+        val rawUrl = endpoint.trim()
+        if (rawUrl.isBlank()) {
+            _customAiTestStatus.value = "Pehle API endpoint URL dalein."
+            return
+        }
+        if (_isTestingCustomAi.value) return
+        viewModelScope.launch {
+            _isTestingCustomAi.value = true
+            _customAiTestStatus.value = "Testing connection…"
+            val result = aiRepo.customClient.testConnection(rawUrl, apiKey, model)
+            result.onSuccess { (reply, latencyMs) ->
+                val normalized = runCatching { aiRepo.customClient.normalizeEndpointUrl(rawUrl) }.getOrDefault(rawUrl)
+                updateSettings {
+                    it.copy(
+                        customAiEnabled = true,
+                        customAiEndpoint = normalized,
+                        customAiApiKey = apiKey.trim(),
+                        customAiModel = model.trim()
+                    )
+                }
+                val msg = "Connected! Reply: \"$reply\" · ${formatLatency(latencyMs)}"
+                _customAiTestStatus.value = msg
+                _toastMessage.value = "Custom endpoint connected (${formatLatency(latencyMs)})"
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Connection failed."
+                _customAiTestStatus.value = msg
+                _toastMessage.value = "Endpoint test failed"
+            }
+            _isTestingCustomAi.value = false
+        }
+    }
+
+    fun clearCustomAiEndpoint() {
+        updateSettings {
+            it.copy(
+                customAiEnabled = false,
+                customAiEndpoint = "",
+                customAiApiKey = "",
+                customAiModel = ""
+            )
+        }
+        _customAiTestStatus.value = "Cleared — built-in engine active"
+        _toastMessage.value = "Custom endpoint removed"
+    }
+
+    fun runSpeedDiagnostics() {
+        if (_isRunningDiagnostics.value) return
+        viewModelScope.launch {
+            _isRunningDiagnostics.value = true
+            _diagnosticsStatus.value = "Checking App Check & cloud speed…"
+            val result = aiRepo.runLiveDiagnostics(getApplication())
+            _diagnosticsStatus.value = result
+            _isRunningDiagnostics.value = false
+        }
+    }
+
     fun setBackgroundServiceEnabled(enabled: Boolean) {
         val context = getApplication<Application>()
         updateSettings { it.copy(backgroundServiceEnabled = enabled) }
@@ -751,6 +943,12 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 "Is APK build me Firebase config (google-services.json) missing hai. GitHub Secrets me GOOGLE_SERVICES_JSON aur FIREBASE_APPLET_CONFIG_XML add karke Build Nova APK dobara run karein. Tab tak phone controls, math, Quick Tools, aur 168 live APIs turant kaam kar rahe hain."
             raw.contains("App Check", ignoreCase = true) || raw.contains("403") ->
                 "Firebase App Check token is invalid. Publish/install the release build (with FIREBASE_APPLET_CONFIG_XML secret) so attestation succeeds."
+            raw.contains("429") || raw.contains("quota", ignoreCase = true) || raw.contains("resource exhausted", ignoreCase = true) ->
+                "Teeno free cloud models par abhi minute limit poori ho gayi hai. 30–60 second rukkar Retry dabayein — koi paisa nahi lagega."
+            raw.contains("413") || raw.contains("too large", ignoreCase = true) || raw.contains("token limit", ignoreCase = true) ->
+                "Prompt ek baar ke liye bahut bada hai. Ise 2 parts me bhejkar Continue button se poora code banayein."
+            raw.contains("503") || raw.contains("overloaded", ignoreCase = true) || raw.contains("unavailable", ignoreCase = true) ->
+                "Server par abhi zyada traffic hai. Retry dabayein, app automatically doosre free model par switch kar dega."
             else -> raw.ifBlank { "Request failed. Check connection and try again." }
         }
     }

@@ -18,6 +18,12 @@ private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 @Volatile
 private var appCheckFactoryInstalled = false
 
+@Volatile
+var lastAppCheckError: String? = null
+
+@Volatile
+var lastAppCheckTokenMs: Long = -1L
+
 /**
  * Configures Firebase App Check before any UI, ViewModel, or AI operation runs.
  * Uses synchronous commit() for debug tokens to avoid race conditions with attestation.
@@ -28,6 +34,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
         if (FirebaseApp.getApps(context).isEmpty()) {
             val initialized = FirebaseApp.initializeApp(context)
             if (initialized == null && FirebaseApp.getApps(context).isEmpty()) {
+                lastAppCheckError = "google-services.json missing in APK"
                 Log.w(TAG, "FirebaseApp could not initialize (google-services.json missing from this build).")
                 return
             }
@@ -75,13 +82,16 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     appCheckFactoryInstalled = true
                     Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
                 } else {
+                    lastAppCheckError = "recaptcha_site_key blank"
                     Log.e(TAG, "recaptcha_site_key resource string is blank.")
                 }
             } else {
+                lastAppCheckError = "recaptcha_site_key missing"
                 Log.e(TAG, "recaptcha_site_key string resource not found in package.")
             }
         }
     } catch (e: Exception) {
+        lastAppCheckError = e.localizedMessage
         Log.e(TAG, "Failed to initialize Firebase App Check", e)
     }
 }
@@ -93,16 +103,22 @@ fun configureAppCheck(context: Context, intent: Intent?) {
 fun prefetchAppCheckToken(context: Context) {
     try {
         if (FirebaseApp.getApps(context).isEmpty()) return
+        val startedMs = android.os.SystemClock.elapsedRealtime()
         FirebaseAppCheck.getInstance()
             .getAppCheckToken(false)
             .addOnCompleteListener { task ->
+                val elapsed = (android.os.SystemClock.elapsedRealtime() - startedMs).coerceAtLeast(1L)
                 if (task.isSuccessful) {
-                    Log.d(TAG, "App Check token warmed in background.")
+                    lastAppCheckTokenMs = elapsed
+                    lastAppCheckError = null
+                    Log.d(TAG, "App Check token warmed in ${elapsed}ms.")
                 } else {
-                    Log.w(TAG, "App Check background warm-up failed: ${task.exception?.localizedMessage}")
+                    lastAppCheckError = task.exception?.localizedMessage ?: "App Check failed"
+                    Log.w(TAG, "App Check background warm-up failed (${elapsed}ms): $lastAppCheckError")
                 }
             }
     } catch (e: Exception) {
+        lastAppCheckError = e.localizedMessage
         Log.w(TAG, "App Check prefetch skipped", e)
     }
 }

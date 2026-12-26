@@ -117,8 +117,22 @@ fun MainScreen(
     val availableVoices by viewModel.availableVoices.collectAsStateWithLifecycle()
     val isRecordingVoice by viewModel.isRecordingVoice.collectAsStateWithLifecycle()
     val customVoiceStatus by viewModel.customVoiceStatus.collectAsStateWithLifecycle()
+    val customAiTestStatus by viewModel.customAiTestStatus.collectAsStateWithLifecycle()
+    val isTestingCustomAi by viewModel.isTestingCustomAi.collectAsStateWithLifecycle()
+    val diagnosticsStatus by viewModel.diagnosticsStatus.collectAsStateWithLifecycle()
+    val isRunningDiagnostics by viewModel.isRunningDiagnostics.collectAsStateWithLifecycle()
     val networkLabel by viewModel.networkLabel.collectAsStateWithLifecycle()
+    val pendingAttachment by viewModel.pendingAttachment.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
+
+    // Zero-permission SAF file picker for attaching any file up to 200 MB
+    val attachmentPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.onAttachmentPicked(uri)
+        }
+    }
 
     // Zero-permission SAF audio file picker for custom voice clip
     val audioPickerLauncher = rememberLauncherForActivityResult(
@@ -262,7 +276,11 @@ fun MainScreen(
                             },
                             onDismissAction = viewModel::dismissActionBanner,
                             networkLabel = networkLabel,
+                            pendingAttachment = pendingAttachment,
+                            onPickAttachment = { attachmentPickerLauncher.launch(arrayOf("*/*")) },
+                            onClearAttachment = viewModel::clearPendingAttachment,
                             onRetryLast = viewModel::retryLastCommand,
+                            onCancelReply = viewModel::cancelActiveReply,
                             modifier = mod
                         )
 
@@ -334,6 +352,14 @@ fun MainScreen(
                             onClearCustomVoice = viewModel::clearCustomVoice,
                             onToggleBackgroundService = ::toggleBackgroundService,
                             onTestVoice = viewModel::speakTestGreeting,
+                            customAiStatus = customAiTestStatus,
+                            isTestingCustomAi = isTestingCustomAi,
+                            onSaveCustomAiEndpoint = viewModel::applyCustomAiEndpoint,
+                            onTestCustomAiEndpoint = viewModel::testCustomAiEndpoint,
+                            onClearCustomAiEndpoint = viewModel::clearCustomAiEndpoint,
+                            diagnosticsStatus = diagnosticsStatus,
+                            isRunningDiagnostics = isRunningDiagnostics,
+                            onRunDiagnostics = viewModel::runSpeedDiagnostics,
                             modifier = mod
                         )
                     }

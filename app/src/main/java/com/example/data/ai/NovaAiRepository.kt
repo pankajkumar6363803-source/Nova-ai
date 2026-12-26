@@ -1,14 +1,22 @@
 package com.example.data.ai
 
+import android.content.Context
+import android.os.SystemClock
 import android.util.Log
+import com.example.data.files.AttachmentKind
+import com.example.data.files.PreparedAttachment
 import com.example.data.model.AssistantSettings
 import com.example.data.model.CodingMode
+import com.example.lastAppCheckError
+import com.example.lastAppCheckTokenMs
 import com.example.util.MarkdownCodeParser
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.FinishReason
+import com.google.firebase.ai.type.GenerateContentResponse
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.ServerException
@@ -17,30 +25,48 @@ import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 private const val TAG = "NovaAiRepository"
-private const val FAST_MODEL = "gemini-3.5-flash-lite"
-private const val SMART_MODEL = "gemini-4-hydrogen"
 
-// Split timeout budget per generation pass (<= 60s total per pass).
-// Auto-continuation uses fresh passes so huge multi-file code completes cleanly.
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
-private const val MAX_AUTO_CONTINUE_PASSES = 2
+// All 3 models below require NO billing on Firebase AI Logic free tier:
+private const val FAST_MODEL = "gemini-3.5-flash-lite"   // Supports MINIMAL/LOW/MEDIUM/HIGH
+private const val BALANCED_MODEL = "gemini-3.8-flash"    // Supports LOW/MEDIUM/HIGH (NEVER MINIMAL)
+private const val SMART_MODEL = "gemini-4-hydrogen"      // Supports LOW/MEDIUM/HIGH (NEVER MINIMAL)
+
+// First-token watchdog timeouts (NOT whole-stream timeouts!):
+// Once token #1 arrives, streaming stays alive as long as chunks arrive within IDLE_CHUNK_TIMEOUT_MS.
+private val CHAT_FIRST_TOKEN_MS = longArrayOf(10_000L, 12_000L, 15_000L)
+private val CODING_FIRST_TOKEN_MS = longArrayOf(18_000L, 20_000L, 18_000L)
+private const val IDLE_CHUNK_TIMEOUT_MS = 25_000L
+private const val MODEL_QUOTA_COOLDOWN_MS = 45_000L
+private const val MAX_AUTO_CONTINUE_PASSES = 4
 private const val HYDROGEN_CODING_MAX_TOKENS = 16384
+private const val FLASH_CODING_MAX_TOKENS = 8192
 private const val LITE_MAX_TOKENS = 8192
+private const val MAX_CACHE_ENTRIES = 24
+private const val CACHE_TTL_MS = 10 * 60 * 1000L
 
 private val ACTION_TAG_REGEX = Regex("\\[ACTION:(\\{[^\\n]*\\})\\]")
-private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|500|502|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val EXCESS_BLANK_LINES_REGEX = Regex("\\n{4,}")
 private val COMPLEX_CODING_REGEX = Regex(
     "\\b(code|program|script|algorithm|refactor|debug|architect|kotlin|python|javascript|typescript|java|c\\+\\+|c#|html|css|sql|compose|react|flutter|dart|rust|go|php|api|database|regex|function|class|app|website|backend|frontend|bug|error|fix)\\b",
     RegexOption.IGNORE_CASE
@@ -65,7 +91,8 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "deadline exceeded",
     "timed out",
     "timeout",
-    "connection reset"
+    "connection reset",
+    "internal error"
 )
 
 data class ParsedAiReply(
@@ -75,6 +102,12 @@ data class ParsedAiReply(
 
 class NovaAiRepository {
 
+    private data class ModelSpec(
+        val name: String,
+        val level: ThinkingLevel,
+        val maxTokensCap: Int
+    )
+
     private data class ModelKey(
         val modelName: String,
         val level: ThinkingLevel,
@@ -82,27 +115,61 @@ class NovaAiRepository {
         val outputTokens: Int
     )
 
+    private data class CacheEntry(
+        val text: String,
+        val savedAtMs: Long
+    )
+
+    private class StreamStallException(message: String) : IOException(message)
+
     private val modelCache = ConcurrentHashMap<ModelKey, GenerativeModel>()
+    val customClient = CustomEndpointClient()
+    private val modelCooldownUntilMs = ConcurrentHashMap<String, Long>()
+    private val responseCache = LinkedHashMap<String, CacheEntry>(MAX_CACHE_ENTRIES, 0.75f, true)
+
+    @Volatile
+    var lastFailureDetail: String? = null
+        private set
+
+    private fun getCachedResponse(key: String): String? = synchronized(responseCache) {
+        val entry = responseCache[key] ?: return null
+        if (System.currentTimeMillis() - entry.savedAtMs > CACHE_TTL_MS) {
+            responseCache.remove(key)
+            return null
+        }
+        entry.text
+    }
+
+    private fun putCachedResponse(key: String, text: String) {
+        if (text.isBlank() || text.length > 48_000) return
+        synchronized(responseCache) {
+            responseCache[key] = CacheEntry(text, System.currentTimeMillis())
+            while (responseCache.size > MAX_CACHE_ENTRIES) {
+                val oldestKey = responseCache.entries.firstOrNull()?.key ?: break
+                responseCache.remove(oldestKey)
+            }
+        }
+    }
+
+    private fun normalizeHugePrompt(raw: String): String {
+        val trimmed = raw.trim().replace("\r\n", "\n")
+        return EXCESS_BLANK_LINES_REGEX.replace(trimmed, "\n\n\n")
+    }
 
     private fun getOrCreateModel(
-        modelName: String,
-        level: ThinkingLevel,
+        spec: ModelSpec,
         systemInstruction: String,
-        outputTokens: Int
+        requestedTokens: Int
     ): GenerativeModel {
-        val safeTokens = if (modelName == FAST_MODEL) {
-            outputTokens.coerceAtMost(LITE_MAX_TOKENS)
-        } else {
-            outputTokens
-        }
-        val key = ModelKey(modelName, level, systemInstruction.hashCode(), safeTokens)
+        val safeTokens = requestedTokens.coerceAtMost(spec.maxTokensCap)
+        val key = ModelKey(spec.name, spec.level, systemInstruction.hashCode(), safeTokens)
         return modelCache.getOrPut(key) {
             Firebase.ai.generativeModel(
-                modelName = modelName,
+                modelName = spec.name,
                 generationConfig = generationConfig {
                     maxOutputTokens = safeTokens
                     thinkingConfig = thinkingConfig {
-                        thinkingLevel = level
+                        thinkingLevel = spec.level
                     }
                 },
                 systemInstruction = content { text(systemInstruction) }
@@ -116,14 +183,11 @@ class NovaAiRepository {
         else -> "Hinglish (natural Roman Hindi + English)"
     }
 
-    private fun buildSystemPrompt(settings: AssistantSettings, lowBandwidth: Boolean): String {
+    private fun buildSystemPrompt(settings: AssistantSettings, compact: Boolean): String {
         val langShort = languageInstruction(settings)
-
-        // Ultra-compact prompt on slow mobile data cuts upload bytes dramatically.
-        if (lowBandwidth) {
-            return "You are ${settings.assistantName}, fast exact assistant for \"${settings.userTitle}\". Reply in $langShort, crisp and accurate, zero fluff. For phone action end with [ACTION:{\"type\":\"flashlight_on|flashlight_off|open_camera|battery|open_app|open_settings|set_alarm|set_timer|dial|sms|web_search|open_url|volume\",...}]."
+        if (compact) {
+            return "You are ${settings.assistantName}, ultra-fast exact assistant for \"${settings.userTitle}\". Reply directly in $langShort in 1-2 short accurate sentences, zero fluff. Only for phone control append [ACTION:{\"type\":\"flashlight_on|flashlight_off|open_camera|battery|open_app|open_settings|set_alarm|set_timer|dial|sms|web_search|open_url|volume\",...}]."
         }
-
         return """
             You are ${settings.assistantName}, a world-class personal voice assistant and senior software engineer on Android. Address the user naturally as "${settings.userTitle}".
             Style: ${settings.personaStyle.instructionHint} | Reply language: $langShort.
@@ -213,40 +277,150 @@ class NovaAiRepository {
         return false
     }
 
-    private suspend fun <T> runWithFallback(
-        primaryName: String,
-        primaryLevel: ThinkingLevel,
-        fallbackName: String,
-        fallbackLevel: ThinkingLevel,
-        systemInstruction: String,
-        outputTokens: Int,
-        block: suspend (GenerativeModel) -> T
-    ): T {
-        val primary = getOrCreateModel(primaryName, primaryLevel, systemInstruction, outputTokens)
-        val fallback = getOrCreateModel(fallbackName, fallbackLevel, systemInstruction, outputTokens)
-        try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "$primaryName timed out after ${PRIMARY_TIMEOUT_MS}ms; failing over to $fallbackName", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) {
+    private fun isQuotaOrOverloadError(e: Exception): Boolean {
+        if (e is QuotaExceededException) return true
+        val msg = e.message.orEmpty().lowercase()
+        return msg.contains("429") ||
+            msg.contains("quota") ||
+            msg.contains("resource exhausted") ||
+            msg.contains("resource_exhausted") ||
+            msg.contains("rate limit") ||
+            msg.contains("503") ||
+            msg.contains("overloaded") ||
+            msg.contains("high demand")
+    }
+
+    /**
+     * Collects a streaming response using a FIRST-TOKEN watchdog instead of killing
+     * healthy long responses mid-stream with a hard total-time timeout.
+     */
+    private suspend fun collectStreamWithWatchdog(
+        stream: Flow<GenerateContentResponse>,
+        firstTokenTimeoutMs: Long,
+        idleTimeoutMs: Long,
+        onChunk: suspend (GenerateContentResponse) -> Unit
+    ) = coroutineScope {
+        val lastBeatMs = AtomicLong(SystemClock.elapsedRealtime())
+        val firstTokenSeen = AtomicBoolean(false)
+        val stalled = AtomicBoolean(false)
+        val chunkChannel = Channel<GenerateContentResponse>(Channel.UNLIMITED)
+        val collectorFailure = AtomicReference<Throwable?>(null)
+
+        val collectorJob = launch {
+            try {
+                stream.collect { chunk ->
+                    lastBeatMs.set(SystemClock.elapsedRealtime())
+                    if (!chunk.text.isNullOrEmpty()) {
+                        firstTokenSeen.set(true)
+                    }
+                    chunkChannel.trySend(chunk)
+                }
+            } catch (e: CancellationException) {
                 throw e
+            } catch (t: Throwable) {
+                collectorFailure.set(t)
+            } finally {
+                chunkChannel.close()
             }
-            Log.w(TAG, "$primaryName transient error; failing over to $fallbackName", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+
+        val watchdogJob = launch {
+            while (collectorJob.isActive) {
+                delay(250L)
+                val idleMs = SystemClock.elapsedRealtime() - lastBeatMs.get()
+                val limitMs = if (firstTokenSeen.get()) idleTimeoutMs else firstTokenTimeoutMs
+                if (idleMs >= limitMs) {
+                    stalled.set(true)
+                    collectorJob.cancel()
+                    chunkChannel.close()
+                    break
+                }
+            }
+        }
+
+        try {
+            // Invoke onChunk strictly on the original flow coroutine so emit() never violates Flow invariants.
+            for (chunk in chunkChannel) {
+                onChunk(chunk)
+            }
+            collectorJob.join()
+        } finally {
+            watchdogJob.cancel()
+            collectorJob.cancel()
+            chunkChannel.close()
+        }
+
+        if (stalled.get()) {
+            val phase = if (firstTokenSeen.get()) "stream stalled" else "no first token after ${firstTokenTimeoutMs / 1000}s"
+            throw StreamStallException(phase)
+        }
+        collectorFailure.get()?.let { throw it }
+    }
+
+    /**
+     * Rotates cleanly across all 3 free-tier Firebase AI Logic models
+     * (gemini-4-hydrogen, gemini-3.8-flash, gemini-3.5-flash-lite).
+     * Never cuts off a stream that is actively delivering tokens!
+     */
+    private suspend fun <T> runWithFreeModelRotation(
+        specs: List<ModelSpec>,
+        systemInstruction: String,
+        requestedTokens: Int,
+        firstTokenTimeoutsMs: LongArray = CODING_FIRST_TOKEN_MS,
+        block: suspend (GenerativeModel, Long) -> T
+    ): T {
+        val now = System.currentTimeMillis()
+        val healthy = specs.filter { (modelCooldownUntilMs[it.name] ?: 0L) <= now }
+        val orderedSpecs = if (healthy.isNotEmpty()) {
+            healthy + specs.filterNot { it in healthy }
+        } else {
+            specs.sortedBy { modelCooldownUntilMs[it.name] ?: 0L }
+        }
+
+        lastFailureDetail = null
+        var lastError: Exception? = null
+        for ((index, spec) in orderedSpecs.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            val firstTokenMs = firstTokenTimeoutsMs.getOrElse(index) { 15_000L }
+            val model = getOrCreateModel(spec, systemInstruction, requestedTokens)
+            try {
+                val result = block(model, firstTokenMs)
+                modelCooldownUntilMs.remove(spec.name)
+                lastFailureDetail = null
+                return result
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                lastError = e
+                lastFailureDetail = "${spec.name}: timed out"
+                Log.w(TAG, "${spec.name} timed out; rotating immediately", e)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!isTransientAiFailure(e)) {
+                    lastFailureDetail = "${spec.name}: ${e.localizedMessage.orEmpty().take(90)}"
+                    throw e
+                }
+                lastError = e
+                lastFailureDetail = "${spec.name}: ${e.localizedMessage.orEmpty().take(90)}"
+                val quotaHit = isQuotaOrOverloadError(e)
+                if (quotaHit) {
+                    modelCooldownUntilMs[spec.name] = System.currentTimeMillis() + MODEL_QUOTA_COOLDOWN_MS
+                }
+                Log.w(TAG, "${spec.name} transient issue (${lastFailureDetail}); rotating", e)
+                if (quotaHit && index < orderedSpecs.lastIndex) {
+                    delay(300L)
+                }
+            }
+        }
+        throw lastError ?: IOException(lastFailureDetail ?: "All free models are temporarily busy.")
     }
 
     private fun mergeContinuation(existing: String, addition: String): String {
         if (addition.isEmpty()) return existing
         if (existing.isEmpty()) return addition
         val trimmedAdd = addition.trimStart('\n', '\r')
-        // Prevent repeating a tiny overlap window from the end of existing text.
-        val tail = existing.takeLast(160)
-        val maxCheck = minOf(tail.length, trimmedAdd.length, 120)
+        val tail = existing.takeLast(180)
+        val maxCheck = minOf(tail.length, trimmedAdd.length, 140)
         for (len in maxCheck downTo 18) {
             if (tail.endsWith(trimmedAdd.substring(0, len))) {
                 return existing + trimmedAdd.substring(len)
@@ -258,6 +432,11 @@ class NovaAiRepository {
     }
 
     private fun buildContinuationPrompt(originalPrompt: String, existingOutput: String): String {
+        val compactOriginal = if (originalPrompt.length > 6000) {
+            originalPrompt.take(4500) + "\n…[middle omitted for continuation]…\n" + originalPrompt.takeLast(1200)
+        } else {
+            originalPrompt
+        }
         val tail = existingOutput.takeLast(1800)
         val unclosed = MarkdownCodeParser.hasUnclosedCodeFence(existingOutput)
         val fenceHint = if (unclosed) {
@@ -267,9 +446,9 @@ class NovaAiRepository {
         }
         return """
             Original request (for accuracy & context):
-            $originalPrompt
+            $compactOriginal
 
-            The previous output reached the length limit right after this exact ending:
+            The previous output stopped right after this exact ending:
             <<<END_ANCHOR>>>
             $tail
             <<<END_ANCHOR>>>
@@ -282,65 +461,163 @@ class NovaAiRepository {
         """.trimIndent()
     }
 
+    private fun codingRotation(deepThinking: Boolean, lowBandwidth: Boolean): List<ModelSpec> {
+        val hydrogenLevel = if (deepThinking && !lowBandwidth) ThinkingLevel.MEDIUM else ThinkingLevel.LOW
+        return listOf(
+            ModelSpec(SMART_MODEL, hydrogenLevel, HYDROGEN_CODING_MAX_TOKENS),
+            ModelSpec(BALANCED_MODEL, ThinkingLevel.LOW, FLASH_CODING_MAX_TOKENS),
+            ModelSpec(FAST_MODEL, ThinkingLevel.MINIMAL, LITE_MAX_TOKENS)
+        )
+    }
+
+    private fun fastChatRotation(): List<ModelSpec> = listOf(
+        ModelSpec(FAST_MODEL, ThinkingLevel.MINIMAL, LITE_MAX_TOKENS),
+        ModelSpec(BALANCED_MODEL, ThinkingLevel.LOW, FLASH_CODING_MAX_TOKENS),
+        ModelSpec(SMART_MODEL, ThinkingLevel.LOW, HYDROGEN_CODING_MAX_TOKENS)
+    )
+
+    private fun buildUserContent(
+        textPrompt: String,
+        attachment: PreparedAttachment?
+    ): Content = content("user") {
+        attachment?.inlineBitmap?.let { image(it) }
+        val bytes = attachment?.inlineBytes
+        val mime = attachment?.inlineMimeType
+        if (bytes != null && !mime.isNullOrBlank()) {
+            inlineData(bytes, mime)
+        }
+        text(textPrompt)
+    }
+
     fun streamAssistantReply(
         prompt: String,
         history: List<Pair<String, String>>,
         settings: AssistantSettings,
-        lowBandwidth: Boolean = false
+        lowBandwidth: Boolean = false,
+        attachment: PreparedAttachment? = null
     ): Flow<String> = flow {
-        val needsHeavyCoding = isComplexCodingQuery(prompt)
-        val systemInstruction = buildSystemPrompt(settings, lowBandwidth && !needsHeavyCoding)
+        val cleanPrompt = normalizeHugePrompt(prompt)
+        val attachmentContext = attachment?.extractedTextContext?.trim().orEmpty()
+        val effectiveTextPrompt = if (attachmentContext.isNotBlank()) {
+            "$attachmentContext\n\nUser Request:\n$cleanPrompt"
+        } else {
+            cleanPrompt
+        }
+        val hasBinaryAttachment = attachment?.inlineBitmap != null || attachment?.inlineBytes != null
+        val isTextOrCodeAttachment = attachment?.meta?.kind == AttachmentKind.TEXT_CODE
+        val needsHeavyCoding = isComplexCodingQuery(cleanPrompt) || isTextOrCodeAttachment
+        val hasAttachment = attachment != null
+        val systemInstruction = buildSystemPrompt(settings, compact = !needsHeavyCoding && !hasAttachment)
 
-        // Preserve full coding prompts; shrink history only on weak mobile data for short non-coding queries.
+        val cacheKey = if (!hasAttachment && (history.isEmpty() || (needsHeavyCoding && cleanPrompt.length > 60))) {
+            "chat|${settings.languageMode.id}|$needsHeavyCoding|${cleanPrompt.lowercase()}"
+        } else {
+            null
+        }
+        if (cacheKey != null) {
+            getCachedResponse(cacheKey)?.let { cached ->
+                emit(cached)
+                return@flow
+            }
+        }
+
         val maxTurns = when {
             needsHeavyCoding -> if (lowBandwidth) 2 else 8
-            lowBandwidth && prompt.length <= 24 -> 0
+            !hasAttachment && cleanPrompt.length <= 24 -> 0
             lowBandwidth -> 2
-            else -> 6
+            else -> 4
         }
         val maxChars = when {
             needsHeavyCoding -> 900
             lowBandwidth -> 220
             else -> 400
         }
+
+        if (settings.customAiEnabled && settings.customAiEndpoint.isNotBlank() && !hasBinaryAttachment) {
+            val customHistory = if (!hasAttachment && cleanPrompt.length <= 24) emptyList()
+            else history.takeLast(maxTurns).map { (r, t) ->
+                r to if (t.length > maxChars) t.take(maxChars) + "…" else t
+            }
+            val customOutput = StringBuilder()
+            var customSucceeded = false
+            try {
+                customClient.streamChat(
+                    settings = settings,
+                    systemPrompt = systemInstruction,
+                    history = customHistory,
+                    userPrompt = effectiveTextPrompt,
+                    maxTokens = when {
+                        needsHeavyCoding -> 8192
+                        hasAttachment -> 4096
+                        lowBandwidth -> 512
+                        else -> 2048
+                    }
+                ).collect { accumulated ->
+                    customOutput.clear()
+                    customOutput.append(accumulated)
+                    emit(accumulated)
+                }
+                customSucceeded = customOutput.isNotEmpty()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!settings.customAiFallbackToCloud) {
+                    throw e
+                }
+                Log.w(TAG, "Custom endpoint failed; falling back to built-in free rotation", e)
+            }
+            if (customSucceeded) {
+                if (cacheKey != null) putCachedResponse(cacheKey, customOutput.toString())
+                return@flow
+            }
+        }
+
         val formattedHistory = sanitizeAlternatingHistory(
             rawHistory = history,
-            currentPrompt = prompt,
+            currentPrompt = cleanPrompt,
             maxTurns = maxTurns,
             maxCharsPerTurn = maxChars
         )
 
         val outputTokens = when {
             needsHeavyCoding -> HYDROGEN_CODING_MAX_TOKENS
+            hasAttachment -> 4096
             lowBandwidth -> 512
             else -> 2048
         }
-
-        val primaryName = if (needsHeavyCoding) SMART_MODEL else FAST_MODEL
-        val primaryLevel = if (needsHeavyCoding) ThinkingLevel.LOW else ThinkingLevel.MINIMAL
-        val fallbackName = if (needsHeavyCoding) FAST_MODEL else SMART_MODEL
-        val fallbackLevel = if (needsHeavyCoding) ThinkingLevel.MINIMAL else ThinkingLevel.LOW
+        val specs = if (needsHeavyCoding || hasAttachment) codingRotation(false, lowBandwidth) else fastChatRotation()
+        val firstTokenTimeouts = if (needsHeavyCoding || hasAttachment) CODING_FIRST_TOKEN_MS else CHAT_FIRST_TOKEN_MS
 
         val accumulated = StringBuilder()
         var finishReason: FinishReason? = null
 
-        runWithFallback(
-            primaryName = primaryName,
-            primaryLevel = primaryLevel,
-            fallbackName = fallbackName,
-            fallbackLevel = fallbackLevel,
+        runWithFreeModelRotation(
+            specs = specs,
             systemInstruction = systemInstruction,
-            outputTokens = outputTokens
-        ) { model ->
+            requestedTokens = outputTokens,
+            firstTokenTimeoutsMs = firstTokenTimeouts
+        ) { model, firstTokenMs ->
             accumulated.clear()
             finishReason = null
-            val stream = if (formattedHistory.isEmpty()) {
-                model.generateContentStream(prompt)
+            val stream = if (hasAttachment) {
+                val userContent = buildUserContent(effectiveTextPrompt, attachment)
+                if (formattedHistory.isEmpty()) {
+                    model.generateContentStream(userContent)
+                } else {
+                    val chat = model.startChat(history = formattedHistory)
+                    chat.sendMessageStream(userContent)
+                }
+            } else if (formattedHistory.isEmpty()) {
+                model.generateContentStream(effectiveTextPrompt)
             } else {
                 val chat = model.startChat(history = formattedHistory)
-                chat.sendMessageStream(prompt)
+                chat.sendMessageStream(effectiveTextPrompt)
             }
-            stream.collect { chunk ->
+            collectStreamWithWatchdog(
+                stream = stream,
+                firstTokenTimeoutMs = firstTokenMs,
+                idleTimeoutMs = IDLE_CHUNK_TIMEOUT_MS
+            ) { chunk ->
                 chunk.candidates.firstOrNull()?.finishReason?.let { finishReason = it }
                 val delta = chunk.text
                 if (!delta.isNullOrEmpty()) {
@@ -350,30 +627,32 @@ class NovaAiRepository {
             }
         }
 
-        // Auto-continue massive coding replies inside Core chat if truncated.
+        var currentText = accumulated.toString()
         if (needsHeavyCoding && !lowBandwidth) {
-            var currentText = accumulated.toString()
             var pass = 0
             while (pass < MAX_AUTO_CONTINUE_PASSES &&
+                currentText.isNotBlank() &&
                 (finishReason == FinishReason.MAX_TOKENS || MarkdownCodeParser.hasUnclosedCodeFence(currentText))
             ) {
                 currentCoroutineContext().ensureActive()
                 pass++
-                val contPrompt = buildContinuationPrompt(prompt, currentText)
+                val contPrompt = buildContinuationPrompt(cleanPrompt, currentText)
                 val addition = StringBuilder()
                 var nextReason: FinishReason? = null
                 try {
-                    runWithFallback(
-                        primaryName = SMART_MODEL,
-                        primaryLevel = ThinkingLevel.LOW,
-                        fallbackName = FAST_MODEL,
-                        fallbackLevel = ThinkingLevel.MINIMAL,
+                    runWithFreeModelRotation(
+                        specs = codingRotation(false, false),
                         systemInstruction = systemInstruction,
-                        outputTokens = HYDROGEN_CODING_MAX_TOKENS
-                    ) { model ->
+                        requestedTokens = HYDROGEN_CODING_MAX_TOKENS,
+                        firstTokenTimeoutsMs = CODING_FIRST_TOKEN_MS
+                    ) { model, firstTokenMs ->
                         addition.clear()
                         nextReason = null
-                        model.generateContentStream(contPrompt).collect { chunk ->
+                        collectStreamWithWatchdog(
+                            stream = model.generateContentStream(contPrompt),
+                            firstTokenTimeoutMs = firstTokenMs,
+                            idleTimeoutMs = IDLE_CHUNK_TIMEOUT_MS
+                        ) { chunk ->
                             chunk.candidates.firstOrNull()?.finishReason?.let { nextReason = it }
                             val delta = chunk.text
                             if (!delta.isNullOrEmpty()) {
@@ -393,6 +672,10 @@ class NovaAiRepository {
                 finishReason = nextReason
             }
         }
+
+        if (cacheKey != null && currentText.isNotBlank()) {
+            putCachedResponse(cacheKey, currentText)
+        }
     }
 
     fun streamCodingResponse(
@@ -403,31 +686,68 @@ class NovaAiRepository {
         deepThinking: Boolean = false,
         lowBandwidth: Boolean = false
     ): Flow<String> = flow {
+        val cleanPrompt = normalizeHugePrompt(prompt)
         val systemInstruction = buildCodingSystemPrompt(settings, language, mode)
 
         val fullPrompt = if (language.equals("Auto", ignoreCase = true)) {
-            prompt
+            cleanPrompt
         } else {
-            "Language: $language\nMode: ${mode.label}\nFull Request:\n$prompt"
+            "Language: $language\nMode: ${mode.label}\nFull Request:\n$cleanPrompt"
         }
 
-        // gemini-4-hydrogen supports LOW, MEDIUM, HIGH (NEVER MINIMAL).
-        val hydrogenLevel = if (deepThinking && !lowBandwidth) ThinkingLevel.MEDIUM else ThinkingLevel.LOW
+        val cacheKey = "code|$language|${mode.id}|$deepThinking|${settings.languageMode.id}|${cleanPrompt.hashCode()}|${cleanPrompt.length}|${if (settings.customAiEnabled) settings.customAiEndpoint else "builtin"}"
+        getCachedResponse(cacheKey)?.let { cached ->
+            emit(cached)
+            return@flow
+        }
+
+        if (settings.customAiEnabled && settings.customAiEndpoint.isNotBlank()) {
+            val customCode = StringBuilder()
+            var customSucceeded = false
+            try {
+                customClient.streamChat(
+                    settings = settings,
+                    systemPrompt = systemInstruction,
+                    history = emptyList(),
+                    userPrompt = fullPrompt,
+                    maxTokens = 8192
+                ).collect { accumulated ->
+                    customCode.clear()
+                    customCode.append(accumulated)
+                    emit(accumulated)
+                }
+                customSucceeded = customCode.isNotEmpty()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!settings.customAiFallbackToCloud) {
+                    throw e
+                }
+                Log.w(TAG, "Custom coding endpoint failed; falling back to built-in free rotation", e)
+            }
+            if (customSucceeded) {
+                putCachedResponse(cacheKey, customCode.toString())
+                return@flow
+            }
+        }
+
         var currentText = ""
         var finishReason: FinishReason? = null
 
         val firstPass = StringBuilder()
-        runWithFallback(
-            primaryName = SMART_MODEL,
-            primaryLevel = hydrogenLevel,
-            fallbackName = FAST_MODEL,
-            fallbackLevel = ThinkingLevel.MINIMAL,
+        runWithFreeModelRotation(
+            specs = codingRotation(deepThinking, lowBandwidth),
             systemInstruction = systemInstruction,
-            outputTokens = HYDROGEN_CODING_MAX_TOKENS
-        ) { model ->
+            requestedTokens = HYDROGEN_CODING_MAX_TOKENS,
+            firstTokenTimeoutsMs = CODING_FIRST_TOKEN_MS
+        ) { model, firstTokenMs ->
             firstPass.clear()
             finishReason = null
-            model.generateContentStream(fullPrompt).collect { chunk ->
+            collectStreamWithWatchdog(
+                stream = model.generateContentStream(fullPrompt),
+                firstTokenTimeoutMs = firstTokenMs,
+                idleTimeoutMs = IDLE_CHUNK_TIMEOUT_MS
+            ) { chunk ->
                 chunk.candidates.firstOrNull()?.finishReason?.let { finishReason = it }
                 val delta = chunk.text
                 if (!delta.isNullOrEmpty()) {
@@ -438,9 +758,8 @@ class NovaAiRepository {
         }
         currentText = firstPass.toString()
 
-        // Seamlessly continue huge multi-file code generations if cut off by max tokens or unclosed fence.
         var pass = 0
-        val maxPasses = if (lowBandwidth) 1 else MAX_AUTO_CONTINUE_PASSES
+        val maxPasses = if (lowBandwidth) 2 else MAX_AUTO_CONTINUE_PASSES
         while (pass < maxPasses &&
             currentText.isNotBlank() &&
             (finishReason == FinishReason.MAX_TOKENS || MarkdownCodeParser.hasUnclosedCodeFence(currentText))
@@ -451,17 +770,19 @@ class NovaAiRepository {
             val addition = StringBuilder()
             var nextReason: FinishReason? = null
             try {
-                runWithFallback(
-                    primaryName = SMART_MODEL,
-                    primaryLevel = ThinkingLevel.LOW,
-                    fallbackName = FAST_MODEL,
-                    fallbackLevel = ThinkingLevel.MINIMAL,
+                runWithFreeModelRotation(
+                    specs = codingRotation(false, lowBandwidth),
                     systemInstruction = systemInstruction,
-                    outputTokens = HYDROGEN_CODING_MAX_TOKENS
-                ) { model ->
+                    requestedTokens = HYDROGEN_CODING_MAX_TOKENS,
+                    firstTokenTimeoutsMs = CODING_FIRST_TOKEN_MS
+                ) { model, firstTokenMs ->
                     addition.clear()
                     nextReason = null
-                    model.generateContentStream(contPrompt).collect { chunk ->
+                    collectStreamWithWatchdog(
+                        stream = model.generateContentStream(contPrompt),
+                        firstTokenTimeoutMs = firstTokenMs,
+                        idleTimeoutMs = IDLE_CHUNK_TIMEOUT_MS
+                    ) { chunk ->
                         chunk.candidates.firstOrNull()?.finishReason?.let { nextReason = it }
                         val delta = chunk.text
                         if (!delta.isNullOrEmpty()) {
@@ -480,6 +801,10 @@ class NovaAiRepository {
             currentText = mergeContinuation(currentText, addition.toString())
             finishReason = nextReason
         }
+
+        if (currentText.isNotBlank()) {
+            putCachedResponse(cacheKey, currentText)
+        }
     }
 
     fun streamContinueCoding(
@@ -490,24 +815,107 @@ class NovaAiRepository {
         settings: AssistantSettings
     ): Flow<String> = flow {
         val systemInstruction = buildCodingSystemPrompt(settings, language, mode)
-        val contPrompt = buildContinuationPrompt(originalPrompt, existingOutput)
+        val contPrompt = buildContinuationPrompt(normalizeHugePrompt(originalPrompt), existingOutput)
         val addition = StringBuilder()
-        runWithFallback(
-            primaryName = SMART_MODEL,
-            primaryLevel = ThinkingLevel.LOW,
-            fallbackName = FAST_MODEL,
-            fallbackLevel = ThinkingLevel.MINIMAL,
+
+        if (settings.customAiEnabled && settings.customAiEndpoint.isNotBlank()) {
+            var customSucceeded = false
+            try {
+                customClient.streamChat(
+                    settings = settings,
+                    systemPrompt = systemInstruction,
+                    history = emptyList(),
+                    userPrompt = contPrompt,
+                    maxTokens = 8192
+                ).collect { accumulated ->
+                    addition.clear()
+                    addition.append(accumulated)
+                    emit(mergeContinuation(existingOutput, accumulated))
+                }
+                customSucceeded = addition.isNotEmpty()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!settings.customAiFallbackToCloud) {
+                    throw e
+                }
+                Log.w(TAG, "Custom continuation failed; falling back to built-in free rotation", e)
+            }
+            if (customSucceeded) return@flow
+        }
+
+        runWithFreeModelRotation(
+            specs = codingRotation(false, false),
             systemInstruction = systemInstruction,
-            outputTokens = HYDROGEN_CODING_MAX_TOKENS
-        ) { model ->
+            requestedTokens = HYDROGEN_CODING_MAX_TOKENS,
+            firstTokenTimeoutsMs = CODING_FIRST_TOKEN_MS
+        ) { model, firstTokenMs ->
             addition.clear()
-            model.generateContentStream(contPrompt).collect { chunk ->
+            collectStreamWithWatchdog(
+                stream = model.generateContentStream(contPrompt),
+                firstTokenTimeoutMs = firstTokenMs,
+                idleTimeoutMs = IDLE_CHUNK_TIMEOUT_MS
+            ) { chunk ->
                 val delta = chunk.text
                 if (!delta.isNullOrEmpty()) {
                     addition.append(delta)
                     emit(mergeContinuation(existingOutput, addition.toString()))
                 }
             }
+        }
+    }
+
+    /**
+     * Real on-device diagnostic test showing App Check status + actual Cloud model latency
+     * so users can pinpoint whether a slow/failing reply is App Check, network, or model quota.
+     */
+    suspend fun runLiveDiagnostics(context: Context): String = withContext(Dispatchers.IO) {
+        val lines = mutableListOf<String>()
+        val hasFirebase = try {
+            FirebaseApp.getApps(context).isNotEmpty()
+        } catch (_: Exception) {
+            false
+        }
+        if (!hasFirebase) {
+            return@withContext "Firebase config missing in this APK build. Rebuild with GitHub Secrets."
+        }
+        val acErr = lastAppCheckError
+        val acMs = lastAppCheckTokenMs
+        lines += when {
+            acMs > 0 -> "App Check: OK (${acMs}ms)"
+            !acErr.isNullOrBlank() -> "App Check: ERROR ($acErr)"
+            else -> "App Check: Waiting…"
+        }
+
+        val startMs = SystemClock.elapsedRealtime()
+        try {
+            val model = getOrCreateModel(
+                spec = ModelSpec(FAST_MODEL, ThinkingLevel.MINIMAL, 64),
+                systemInstruction = "Reply strictly with OK",
+                requestedTokens = 16
+            )
+            val reply = withTimeout(12_000L) {
+                model.generateContent("hi").text.orEmpty().trim()
+            }
+            val elapsed = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
+            lines += "Cloud ($FAST_MODEL): OK (${elapsed}ms) → \"${reply.take(20)}\""
+        } catch (e: Exception) {
+            val elapsed = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
+            lines += "Cloud ($FAST_MODEL): FAIL (${elapsed}ms) → ${e.localizedMessage.orEmpty().take(120)}"
+        }
+        lines.joinToString("\n")
+    }
+
+    fun warmModelInstances(settings: AssistantSettings) {
+        try {
+            val compactPrompt = buildSystemPrompt(settings, compact = true)
+            getOrCreateModel(
+                spec = ModelSpec(FAST_MODEL, ThinkingLevel.MINIMAL, LITE_MAX_TOKENS),
+                systemInstruction = compactPrompt,
+                requestedTokens = 1024
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Model instance warm-up skipped", e)
         }
     }
 

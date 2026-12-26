@@ -37,4 +37,9 @@
     <string name="action_fix_errors">Fix Errors</string>
     <string name="cd_fix_errors">Audit and fix errors in generated code</string>
     <string name="cd_toggle_deep_mode">Toggle between Fast and Deep reasoning mode</string>
+    <string name="section_custom_endpoint">Custom API Endpoint</string>
+    <string name="cd_clear_endpoint">Clear custom API endpoint</string>
+    <string name="cd_test_endpoint">Test custom API endpoint connection</string>
+    <string name="cd_attach_file">Attach any file up to 200 MB</string>
+    <string name="cd_remove_attachment">Remove attached file</string>
 </resources>

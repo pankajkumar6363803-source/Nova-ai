@@ -21,7 +21,7 @@ private const val TAG = "LiveApiHub"
 private val PIN_REGEX = Regex("\\b[1-9][0-9]{5}\\b")
 private val CURRENCY_REGEX = Regex("(\\d+(?:\\.\\d+)?)\\s*([a-z]{3})\\s*(?:to|in|mein)\\s*([a-z]{3})")
 private val CODING_INTENT_REGEX = Regex(
-    "\\b(code|program|script|function|class|app banao|website|html|css|python|kotlin|java|javascript|react|sql|algorithm|debug|error fix)\\b"
+    "\\b(code|program|script|function|class|app banao|banao|likho|website|html|css|python|kotlin|java|javascript|typescript|react|flutter|sql|algorithm|debug|error fix|build|create|component|screen|widget|api)\\b"
 )
 
 data class LiveApiResult(
@@ -43,9 +43,9 @@ class LiveApiHub {
 
     private val client = OkHttpClient.Builder()
         .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(8, TimeUnit.SECONDS)
-        .writeTimeout(6, TimeUnit.SECONDS)
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .writeTimeout(3, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .followRedirects(true)
         .build()
@@ -114,8 +114,8 @@ class LiveApiHub {
             }
         }
 
-        // Avoid hijacking coding prompts (e.g. "weather app ka code likho") with slow HTTP lookups.
-        if (CODING_INTENT_REGEX.containsMatchIn(lower)) {
+        // Avoid hijacking long prompts or coding prompts with slow HTTP lookups.
+        if (q.length > 100 || CODING_INTENT_REGEX.containsMatchIn(lower)) {
             return@withContext null
         }
 

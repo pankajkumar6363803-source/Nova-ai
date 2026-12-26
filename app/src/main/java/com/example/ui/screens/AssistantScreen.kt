@@ -32,19 +32,28 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Alarm
+import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FlashlightOn
+import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -70,6 +79,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.files.AttachmentKind
+import com.example.data.files.PendingAttachment
 import com.example.data.local.ChatMessageEntity
 import com.example.data.model.AiStreamState
 import com.example.data.model.AssistantSettings
@@ -113,7 +124,11 @@ fun AssistantScreen(
     onSaveCode: (String, String, String) -> Unit,
     onDismissAction: () -> Unit,
     networkLabel: String? = null,
+    pendingAttachment: PendingAttachment? = null,
+    onPickAttachment: () -> Unit = {},
+    onClearAttachment: () -> Unit = {},
     onRetryLast: () -> Unit = {},
+    onCancelReply: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val accent = LocalNeonAccent.current
@@ -243,12 +258,26 @@ fun AssistantScreen(
             when (aiState) {
                 is AiStreamState.Loading -> {
                     item(key = "ai_loading") {
+                        var elapsedTenths by remember { mutableStateOf(0) }
+                        LaunchedEffect(Unit) {
+                            while (true) {
+                                kotlinx.coroutines.delay(100L)
+                                elapsedTenths++
+                            }
+                        }
+                        val elapsedLabel = String.format(java.util.Locale.US, "%.1fs", elapsedTenths / 10.0)
+                        val stageText = when {
+                            elapsedTenths < 25 -> "Fast reply la raha hoon…"
+                            elapsedTenths < 80 -> "Cloud se connect ho raha hai…"
+                            else -> "Doosre fast model par switch…"
+                        }
                         GlassCard(
                             highlighted = true,
                             contentPadding = 14.dp,
                             shape = RoundedCornerShape(20.dp)
                         ) {
                             Row(
+                                modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
@@ -257,11 +286,36 @@ fun AssistantScreen(
                                     strokeWidth = 2.dp,
                                     color = accent.primary
                                 )
-                                Text(
-                                    text = "${settings.assistantName} is thinking…",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = TextPrimary
-                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${settings.assistantName} · $elapsedLabel",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = accent.primary
+                                    )
+                                    Text(
+                                        text = stageText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextPrimary
+                                    )
+                                }
+                                GlassPill(
+                                    selected = false,
+                                    accentColor = ErrorNeon,
+                                    onClick = onCancelReply,
+                                    modifier = Modifier.testTag("cancel_active_reply_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Stop,
+                                        contentDescription = stringResource(R.string.cd_stop_voice),
+                                        tint = ErrorNeon,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "Stop",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ErrorNeon
+                                    )
+                                }
                             }
                         }
                     }
@@ -439,6 +493,82 @@ fun AssistantScreen(
             }
         }
 
+        // Pending 200 MB file attachment chip
+        AnimatedVisibility(
+            visible = pendingAttachment != null,
+            enter = fadeIn() + slideInVertically { it / 2 },
+            exit = fadeOut()
+        ) {
+            pendingAttachment?.let { file ->
+                GlassCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 680.dp)
+                        .padding(top = 6.dp),
+                    shape = RoundedCornerShape(18.dp),
+                    accentBorder = accent.primary.copy(alpha = 0.65f),
+                    contentPadding = 10.dp
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        val fileIcon = when (file.kind) {
+                            AttachmentKind.IMAGE -> Icons.Rounded.Image
+                            AttachmentKind.PDF -> Icons.Rounded.PictureAsPdf
+                            AttachmentKind.AUDIO -> Icons.Rounded.AudioFile
+                            AttachmentKind.VIDEO -> Icons.Rounded.VideoFile
+                            AttachmentKind.TEXT_CODE -> Icons.Rounded.Description
+                            AttachmentKind.ARCHIVE -> Icons.Rounded.FolderZip
+                            AttachmentKind.BINARY -> Icons.Rounded.InsertDriveFile
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(accent.primary.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = fileIcon,
+                                contentDescription = null,
+                                tint = accent.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = file.displayName,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${file.kind.label} · ${file.sizeLabel} (max 200 MB)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(
+                            onClick = onClearAttachment,
+                            modifier = Modifier.testTag("remove_attachment_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = stringResource(R.string.cd_remove_attachment),
+                                tint = TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Frosted Bottom Command Bar
         GlassCard(
             modifier = Modifier
@@ -452,7 +582,7 @@ fun AssistantScreen(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 val micActive = avatarState == AvatarState.LISTENING || avatarState == AvatarState.SPEAKING
                 Box(
@@ -496,15 +626,27 @@ fun AssistantScreen(
                     )
                 }
 
+                IconButton(
+                    onClick = onPickAttachment,
+                    modifier = Modifier.testTag("attach_file_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AttachFile,
+                        contentDescription = stringResource(R.string.cd_attach_file),
+                        tint = if (pendingAttachment != null) accent.primary else TextSecondary,
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
+
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .padding(horizontal = 8.dp, vertical = 10.dp),
+                        .padding(horizontal = 4.dp, vertical = 10.dp),
                     contentAlignment = Alignment.CenterStart
                 ) {
                     if (commandText.isEmpty()) {
                         Text(
-                            text = stringResource(R.string.hint_command),
+                            text = if (pendingAttachment != null) "Ask about this file…" else stringResource(R.string.hint_command),
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextTertiary,
                             maxLines = 1,
@@ -521,7 +663,7 @@ fun AssistantScreen(
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                         keyboardActions = KeyboardActions(
                             onSend = {
-                                if (commandText.isNotBlank()) {
+                                if (commandText.isNotBlank() || pendingAttachment != null) {
                                     onSendCommand(commandText)
                                     commandText = ""
                                 }
@@ -533,7 +675,7 @@ fun AssistantScreen(
                     )
                 }
 
-                val canSend = commandText.isNotBlank()
+                val canSend = commandText.isNotBlank() || pendingAttachment != null
                 Box(
                     modifier = Modifier
                         .size(48.dp)

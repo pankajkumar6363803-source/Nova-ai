@@ -79,6 +79,16 @@ class DeviceActionExecutor(private val context: Context) {
      */
     fun tryExecuteInstantCommand(rawInput: String): DeviceActionResult? {
         val q = rawInput.lowercase(Locale.ROOT).trim()
+        // Never hijack coding prompts or long multi-sentence requests that happen to mention
+        // words like "battery", "time", "date", "volume", or "camera".
+        if (q.length > 90 || q.contains("```") || q.contains("{") ||
+            q.contains("code") || q.contains("program") || q.contains("script") ||
+            q.contains("app banao") || q.contains("website") || q.contains("kotlin") ||
+            q.contains("python") || q.contains("html") || q.contains("javascript") ||
+            q.contains("error fix") || q.contains("debug")
+        ) {
+            return null
+        }
 
         return when {
             // Flashlight ON

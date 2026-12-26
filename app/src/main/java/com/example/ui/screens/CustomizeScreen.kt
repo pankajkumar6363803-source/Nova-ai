@@ -67,6 +67,7 @@ import com.example.data.model.PersonaStyle
 import com.example.data.model.VoiceEngineMode
 import com.example.data.model.VoiceOption
 import com.example.data.model.VoicePreset
+import com.example.ui.components.CustomAiEndpointCard
 import com.example.ui.components.GlassCard
 import com.example.ui.components.GlassPill
 import com.example.ui.components.HologramAvatar
@@ -95,6 +96,14 @@ fun CustomizeScreen(
     onClearCustomVoice: () -> Unit,
     onToggleBackgroundService: (Boolean) -> Unit,
     onTestVoice: () -> Unit,
+    customAiStatus: String? = null,
+    isTestingCustomAi: Boolean = false,
+    onSaveCustomAiEndpoint: (endpoint: String, apiKey: String, model: String, enabled: Boolean, fallbackToCloud: Boolean) -> Unit = { _, _, _, _, _ -> },
+    onTestCustomAiEndpoint: (endpoint: String, apiKey: String, model: String) -> Unit = { _, _, _ -> },
+    onClearCustomAiEndpoint: () -> Unit = {},
+    diagnosticsStatus: String? = null,
+    isRunningDiagnostics: Boolean = false,
+    onRunDiagnostics: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val accent = LocalNeonAccent.current
@@ -196,6 +205,21 @@ fun CustomizeScreen(
                     }
                 }
             }
+        }
+
+        // Custom API Endpoint Studio (OpenRouter / Groq / DeepSeek / Ollama / Self-hosted)
+        item {
+            CustomAiEndpointCard(
+                settings = settings,
+                statusMessage = customAiStatus,
+                isTesting = isTestingCustomAi,
+                onSave = onSaveCustomAiEndpoint,
+                onTest = onTestCustomAiEndpoint,
+                onClear = onClearCustomAiEndpoint,
+                diagnosticsStatus = diagnosticsStatus,
+                isRunningDiagnostics = isRunningDiagnostics,
+                onRunDiagnostics = onRunDiagnostics
+            )
         }
 
         // MY VOICE & CUSTOM VOICE LINK STUDIO
