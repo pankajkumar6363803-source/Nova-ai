@@ -37,13 +37,10 @@ jobs:
           if [ -z "$SDKMANAGER" ]; then
             SDKMANAGER="$(command -v sdkmanager || true)"
           fi
-          if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager not found, falling back to Gradle SDK auto-download"
-          else
+          if [ -n "$SDKMANAGER" ]; then
             echo "Using sdkmanager: $SDKMANAGER"
             mkdir -p "$SDK_DIR/licenses"
             yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
-            # Ensure platform-tools and compileSdk 37 (if published in repo) are available
             "$SDKMANAGER" --sdk_root="$SDK_DIR" "platform-tools" || true
             PLATFORM_PKG="$("$SDKMANAGER" --sdk_root="$SDK_DIR" --list 2>/dev/null | awk '/platforms;android-37/{print $1; exit}' || true)"
             if [ -n "$PLATFORM_PKG" ]; then
@@ -53,13 +50,21 @@ jobs:
           fi
           echo "$SDK_DIR/platform-tools" >> "$GITHUB_PATH"
 
-      - name: Ensure gradlew is executable
-        run: chmod +x gradlew
-
-      - name: Set up Gradle
+      - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Verify project config
+        shell: bash
+        run: |
+          test -f app/build.gradle.kts
+          test -f app/google-services.json
+          test -f app/src/main/res/values/firebase_applet_config.xml
+          echo "All required Android & Firebase config files verified."
 
       - name: Prepare release signing keystore
+        shell: bash
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
@@ -73,6 +78,7 @@ jobs:
           else
             GEN_PASS="$(openssl rand -hex 16)"
             echo "::add-mask::$GEN_PASS"
+            rm -f /tmp/nova-release.jks
             keytool -genkeypair -v \
               -keystore /tmp/nova-release.jks \
               -alias upload \
@@ -88,11 +94,22 @@ jobs:
           fi
 
       - name: Build Release APK
-        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
+        shell: bash
+        run: |
+          gradle :app:assembleRelease --no-daemon --stacktrace \
+            -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.configuration-cache=false
 
       - name: Prepare APK file
+        shell: bash
         run: |
-          cp app/build/outputs/apk/release/app-release.apk Nova-release.apk
+          APK_PATH="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n1)"
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "Release APK not found!" >&2
+            ls -la app/build/outputs/apk/release || true
+            exit 1
+          fi
+          cp "$APK_PATH" Nova-release.apk
           ls -lh Nova-release.apk
 
       - name: Upload APK artifact
@@ -102,10 +119,13 @@ jobs:
           path: Nova-release.apk
 
       - name: Publish APK to GitHub Releases
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete latest --yes --cleanup-tag || true
+          gh release delete latest --yes --cleanup-tag >/dev/null 2>&1 || true
           gh release create latest Nova-release.apk \
+            --target "${{ github.sha }}" \
+            --latest \
             --title "Nova Latest Release" \
             --notes "Tap **Nova-release.apk** below to download and install on your Android phone."
